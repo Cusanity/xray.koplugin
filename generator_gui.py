@@ -13,11 +13,12 @@ Usage:
     python generator_gui.py
 
 Requires:
-    pip install PyQt6
+    pip install -r requirements.txt
 """
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import socket
@@ -47,80 +48,89 @@ if _BUNDLE_DIR not in sys.path:
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-# Load .env early so ai_client picks up keys at import time (same as generator).
-try:
-    from dotenv import load_dotenv
+for _dependency_attempt in range(2):
+    try:
+        # Load .env early so ai_client picks up keys at import time.
+        from dotenv import load_dotenv
 
-    load_dotenv(os.path.join(_SCRIPT_DIR, ".env"), override=True)
-except ImportError:
-    pass
+        load_dotenv(os.path.join(_SCRIPT_DIR, ".env"), override=True)
 
-from PyQt6.QtCore import QEvent, QObject, QRect, QRectF, QSize, Qt, QThread, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import (
-    QAction,
-    QColor,
-    QDesktopServices,
-    QFont,
-    QFontMetrics,
-    QIcon,
-    QPainter,
-    QPainterPath,
-    QPen,
-    QPixmap,
-    QTextCursor,
-)
-from PyQt6.QtWidgets import (
-    QAbstractItemView,
-    QAbstractScrollArea,
-    QAbstractSpinBox,
-    QApplication,
-    QButtonGroup,
-    QCheckBox,
-    QComboBox,
-    QDialog,
-    QDialogButtonBox,
-    QDoubleSpinBox,
-    QFileDialog,
-    QFormLayout,
-    QFrame,
-    QGroupBox,
-    QHBoxLayout,
-    QHeaderView,
-    QInputDialog,
-    QLabel,
-    QLineEdit,
-    QMainWindow,
-    QMenu,
-    QMessageBox,
-    QPlainTextEdit,
-    QProgressBar,
-    QPushButton,
-    QScrollArea,
-    QSizePolicy,
-    QSplitter,
-    QSpinBox,
-    QSplashScreen,
-    QStackedWidget,
-    QTabWidget,
-    QTableWidget,
-    QTableWidgetItem,
-    QTextEdit,
-    QTreeWidget,
-    QTreeWidgetItem,
-    QVBoxLayout,
-    QWidget,
-    QWizard,
-    QWizardPage,
-)
+        from PyQt6.QtCore import QEvent, QObject, QRect, QRectF, QSize, Qt, QThread, QTimer, QUrl, pyqtSignal
+        from PyQt6.QtGui import (
+            QAction,
+            QColor,
+            QDesktopServices,
+            QFont,
+            QFontMetrics,
+            QIcon,
+            QPainter,
+            QPainterPath,
+            QPen,
+            QPixmap,
+            QTextCursor,
+        )
+        from PyQt6.QtWidgets import (
+            QAbstractItemView,
+            QAbstractScrollArea,
+            QAbstractSpinBox,
+            QApplication,
+            QButtonGroup,
+            QCheckBox,
+            QComboBox,
+            QDialog,
+            QDialogButtonBox,
+            QDoubleSpinBox,
+            QFileDialog,
+            QFormLayout,
+            QFrame,
+            QGroupBox,
+            QHBoxLayout,
+            QHeaderView,
+            QInputDialog,
+            QLabel,
+            QLineEdit,
+            QMainWindow,
+            QMenu,
+            QMessageBox,
+            QPlainTextEdit,
+            QProgressBar,
+            QPushButton,
+            QScrollArea,
+            QSizePolicy,
+            QSplitter,
+            QSpinBox,
+            QSplashScreen,
+            QStackedWidget,
+            QTabWidget,
+            QTableWidget,
+            QTableWidgetItem,
+            QTextEdit,
+            QTreeWidget,
+            QTreeWidgetItem,
+            QVBoxLayout,
+            QWidget,
+            QWizard,
+            QWizardPage,
+        )
 
-import ai_client
-import calibre_browser
-import copilot_auth
-import md3_theme
-import retry_config
-import webdav_sync
-from retry_config import RetryChain, RetryChainOptions, RetryEntry
-from gui_i18n import AVAILABLE_LANGUAGES, tr
+        import ai_client
+        import calibre_browser
+        import copilot_auth
+        import md3_theme
+        import retry_config
+        import webdav_sync
+        from retry_config import RetryChain, RetryChainOptions, RetryEntry
+        from gui_i18n import AVAILABLE_LANGUAGES, tr
+    except ModuleNotFoundError:
+        if _dependency_attempt or __name__ != "__main__" or getattr(sys, "frozen", False):
+            raise
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-r", os.path.join(_SCRIPT_DIR, "requirements.txt")],
+            check=True,
+        )
+        importlib.invalidate_caches()
+    else:
+        break
 
 # =============================================================================
 # Constants
@@ -3785,7 +3795,10 @@ class MainWindow(QMainWindow):
             self.model_combo.setEditText(model)
         self.device_edit.setText(self._prefs.get("device", ""))
         self.autopush_chk.setChecked(bool(self._prefs.get("auto_push", False)))
-        self.webdav_url_edit.setText(self._prefs.get("webdav_url", ""))
+        self.webdav_url_edit.setText(self._prefs.get(
+            "webdav_url",
+            "https://cusanity.synology.me:5006/homes/cusanity/oneDrive/RESET/KOReader/xray.koplugin/xray",
+        ))
         self.webdav_user_edit.setText(self._prefs.get("webdav_user", ""))
         self.webdav_pass_edit.setText(self._prefs.get("webdav_pass", ""))
         self.webdav_autopush_chk.setChecked(
