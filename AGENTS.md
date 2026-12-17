@@ -196,3 +196,8 @@ When editing Python generator tooling (`generator.py`, `generator_gui.py`, `gui_
    credentials in the GUI, ensure they are saved to both `.env` (via `_save_env` in-place
    update) and `.xray_prefs.json` (via `_save_prefs`), wired into `_apply_config()`, and
    loaded with fallback in `_add_key_row()`. Never rely solely on in-memory state.
+
+For every request that changes files:
+
+5. **Commit and push.** After the checks pass, stage only this request's paths (never
+   `.env`), make one conventional commit, then `git push` to `origin/main`.
