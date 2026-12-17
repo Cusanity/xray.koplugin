@@ -164,6 +164,10 @@ CALIBRE_LIBRARY=/path/to/your/Calibre Library
 
 > 将 `.env` 放在 `xray.koplugin/` 根目录，API 密钥即可持久化。
 
+### 无界面生成
+
+`python generator_gui.py --generate 书.epub [更多.epub ...]` 不打开窗口，直接执行与「生成 X-Ray」按钮完全相同的流程，并使用 GUI 已保存的设置（模型/重试链、输出目录、自动推送、WebDAV 自动上传等）。日志输出到标准输出；全部成功返回 0，有书失败返回 1，无法开始（文件不存在、未选模型、缺少 API 密钥）返回 2。Monitor Manager 的 Calibre 监控即通过此方式为新书生成 X-Ray。`python generator_gui.py --describe` 以一行 JSON 输出上述流程当前会使用的设置（模型链、输出目录、推送选项），Monitor Manager 在其 X-Ray 设置中显示这些信息。
+
 ### 标签页说明
 
 | 标签页 | 功能 |

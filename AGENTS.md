@@ -127,6 +127,13 @@ The desktop GUI operates on a **two-layer persistence architecture**:
   only: it reuses the backend functions (`process_book`, `create_client`, `scan_calibre_library`,
   `push_to_koreader`, …) and adds no pipeline logic, so the PARITY RULE does not apply to it.
   Run with `python generator_gui.py`. Requires `pip install PyQt6` (see `requirements.txt`).
+  `python generator_gui.py --generate BOOK.epub …` runs the **Generate X-Ray** button headlessly:
+  it builds the same `MainWindow` offscreen (so saved settings load the same way) and calls the
+  button's `_begin_analysis(paths)`. Exit codes: 0 all succeeded, 1 a book failed, 2 couldn't start.
+  `python generator_gui.py --describe` prints one JSON line with the settings that run would use
+  (`models`, `apiKeyPresent`, `outputDir`, `pushToDevice`, `webdavUpload`, `geminiBatch`), read
+  through the same `_analysis_plan()`; Monitor Manager shows it in its X-Ray settings.
+  Monitor Manager relies on this contract; keep the button and headless run on `_begin_analysis`.
 - `gui_i18n.py` — i18n for the PyQt6 GUI (`tr()` + `_TRANSLATIONS` registry; see the GUI i18n
   section above). GUI-only; unrelated to the Lua `languages/*.po` files.
 - `master_data.py` — accumulate/merge/dedup/serialize (mirror of Lua `MasterData`).

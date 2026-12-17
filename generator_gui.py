@@ -2061,8 +2061,12 @@ class _AdaptiveStackedWidget(QStackedWidget):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self) -> None:
+    def __init__(self, headless: bool = False) -> None:
         super().__init__()
+        # Headless runs (``--generate``) load the same saved settings into the
+        # same widgets, but print instead of showing dialogs and skip startup chores.
+        self._headless = headless
+        self._failed_books = 0
         self._prefs: dict[str, Any] = calibre_browser._load_preferences()
 
         # Activate the UI language before any widgets/strings are created.
@@ -2135,7 +2139,8 @@ class MainWindow(QMainWindow):
 
         # Defer slow init (model fetches, filesystem scan, wizard) until after
         # the window is visible so startup feels instant.
-        QTimer.singleShot(0, self._deferred_init)
+        if not headless:
+            QTimer.singleShot(0, self._deferred_init)
 
     # ------------------------------------------------------------------ menu
     def _build_menu(self) -> None:
@@ -3890,14 +3895,7 @@ class MainWindow(QMainWindow):
                 target_path = launcher
                 arguments = ""
             else:
-                venv_py = os.path.join(
-                    _SCRIPT_DIR, "prompts", ".venv", "Scripts", "pythonw.exe"
-                )
-                if not os.path.isfile(venv_py):
-                    venv_py = os.path.join(
-                        _SCRIPT_DIR, "prompts", ".venv", "Scripts", "python.exe"
-                    )
-                target_path = venv_py
+                target_path = sys.executable
                 arguments = f'"{os.path.join(_SCRIPT_DIR, "generator_gui.py")}"'
 
         def _ps_quote(value: str) -> str:
@@ -4650,7 +4648,16 @@ class MainWindow(QMainWindow):
                 tr("Select one or more books in the table first."),
             )
             return
-        self._apply_config()
+        self._begin_analysis(paths)
+
+    def _warn(self, title: str, text: str) -> None:
+        if self._headless:
+            print(f"{title}: {text}", file=sys.__stderr__, flush=True)
+        else:
+            QMessageBox.warning(self, title, text)
+
+    def _analysis_plan(self) -> dict[str, Any]:
+        """What Generate X-Ray runs with, read from the settings shown in the window."""
         # The retry chain is the source of truth; its primary entry drives the
         # client/model handed to the worker (the engine builds the rest lazily).
         chain = self._chain_from_ui()
@@ -4660,17 +4667,61 @@ class MainWindow(QMainWindow):
         else:
             api = self.provider_combo.currentData()
             model = self.model_combo.currentText().strip()
-        if not model:
-            QMessageBox.warning(self, tr("No model"), tr("Choose a model on the Configuration tab."))
-            return
-        if not self._provider_key_present(api):
-            QMessageBox.warning(self, tr("Missing API key"), tr("Set the API key for this provider."))
-            return
+        return {
+            "chain": chain,
+            "api": api,
+            "model": model,
+            "device": self.device_edit.text().strip(),
+            "auto_push": self.autopush_chk.isChecked(),
+            "webdav_cfg": self._webdav_config(),
+            "webdav_auto": self.webdav_autopush_chk.isChecked(),
+            "use_batch": bool(
+                api == "gemini"
+                and hasattr(self, "gemini_batch_chk")
+                and self.gemini_batch_chk.isChecked()
+            ),
+        }
 
-        device = self.device_edit.text().strip()
-        auto_push = self.autopush_chk.isChecked()
-        webdav_cfg = self._webdav_config()
-        webdav_auto = self.webdav_autopush_chk.isChecked()
+    def describe_settings(self) -> dict[str, Any]:
+        """The settings Generate X-Ray would use now, for other apps to display."""
+        plan = self._analysis_plan()
+        names = dict(PROVIDERS)
+        entries = plan["chain"].entries or (
+            [RetryEntry(provider=plan["api"], model=plan["model"])] if plan["model"] else []
+        )
+        # Generate X-Ray applies the output field to XRAY_OUTPUT_DIR before resolving the folder.
+        os.environ["XRAY_OUTPUT_DIR"] = self.xray_output_edit.text().strip()
+        webdav = plan["webdav_cfg"]
+        return {
+            "models": [
+                {"provider": names.get(e.provider, e.provider), "model": e.model}
+                for e in entries
+            ],
+            "apiKeyPresent": bool(plan["model"]) and self._provider_key_present(plan["api"]),
+            "outputDir": get_xray_base_dir(),
+            "pushToDevice": plan["device"] if plan["auto_push"] and plan["device"] else None,
+            "webdavUpload": bool(plan["webdav_auto"] and webdav.is_configured()),
+            "geminiBatch": plan["use_batch"],
+        }
+
+    def _begin_analysis(self, paths: list[str]) -> bool:
+        """Start the batch the Generate X-Ray button runs; False if it can't start."""
+        if self._proc_thread is not None:
+            return False
+        self._apply_config()
+        plan = self._analysis_plan()
+        api, model = plan["api"], plan["model"]
+        if not model:
+            self._warn(tr("No model"), tr("Choose a model on the Configuration tab."))
+            return False
+        if not self._provider_key_present(api):
+            self._warn(tr("Missing API key"), tr("Set the API key for this provider."))
+            return False
+
+        device = plan["device"]
+        auto_push = plan["auto_push"]
+        webdav_cfg = plan["webdav_cfg"]
+        webdav_auto = plan["webdav_auto"]
         self._save_prefs()
 
         self.start_btn.setEnabled(False)
@@ -4685,11 +4736,7 @@ class MainWindow(QMainWindow):
             )
         )
 
-        use_batch = bool(
-            api == "gemini"
-            and hasattr(self, "gemini_batch_chk")
-            and self.gemini_batch_chk.isChecked()
-        )
+        use_batch = plan["use_batch"]
         self._proc_thread = QThread()
         self._proc_worker = ProcessWorker(
             paths, api, model, device, auto_push, webdav_cfg, webdav_auto,
@@ -4706,6 +4753,7 @@ class MainWindow(QMainWindow):
         self._proc_worker.finished.connect(self._proc_thread.quit)
         self._proc_thread.finished.connect(self._on_batch_finished)
         self._proc_thread.start()
+        return True
 
     def _stop_analysis(self) -> None:
         if self._proc_worker is not None:
@@ -4723,6 +4771,8 @@ class MainWindow(QMainWindow):
         self.overall_bar.setValue(index - 1)
 
     def _on_book_finished(self, path: str, success: bool, message: str) -> None:
+        if not success:
+            self._failed_books += 1
         state = tr("✓ done") if success else tr("✗ failed: {message}").format(message=message)
         self._append_log(f"[{os.path.basename(path)}] {state}\n")
         if hasattr(self, "_batch_index"):
@@ -4764,6 +4814,9 @@ class MainWindow(QMainWindow):
         self.overall_label.setText(tr("Batch complete"))
         self._append_log(tr("=== Batch complete ===\n"))
         self.statusBar().showMessage(tr("Batch complete."), 5000)
+        if self._headless:
+            QApplication.quit()
+            return
         usage = ai_client.get_token_usage()
         if usage:
             dlg = CostSummaryDialog(usage, self)
@@ -4792,6 +4845,10 @@ class MainWindow(QMainWindow):
 
     # ================================================================== log
     def _append_log(self, text: str) -> None:
+        if self._headless and sys.__stdout__ is not None:
+            # The worker redirects sys.stdout into this log, so write to the real stream.
+            sys.__stdout__.write(text)
+            sys.__stdout__.flush()
         sb = self.log_view.verticalScrollBar()
         prev_scroll = sb.value()
 
@@ -5299,7 +5356,46 @@ def _create_splash_screen(is_dark: bool) -> QSplashScreen:
     return QSplashScreen(pixmap, Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.FramelessWindowHint)
 
 
+def _headless_window() -> tuple[QApplication, "MainWindow"]:
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication(sys.argv[:1])
+    return app, MainWindow(headless=True)
+
+
+def describe_headless() -> int:
+    """Print, as one JSON line, the settings Generate X-Ray would use now."""
+    _app, window = _headless_window()
+    print(json.dumps(window.describe_settings(), ensure_ascii=False), flush=True)
+    return 0
+
+
+def run_headless(paths: list[str]) -> int:
+    """Run the Generate X-Ray button's batch for ``paths`` with the saved settings.
+
+    Returns 0 when every book succeeded, 1 when any failed, 2 when it couldn't start.
+    """
+    missing = [p for p in paths if not os.path.isfile(p)]
+    if missing:
+        print(f"EPUB not found: {missing[0]}", file=sys.stderr, flush=True)
+        return 2
+    app, window = _headless_window()
+    if not window._begin_analysis([os.path.abspath(p) for p in paths]):
+        return 2
+    app.exec()
+    return 1 if window._failed_books else 0
+
+
 def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] == "--describe":
+        sys.exit(describe_headless())
+    if len(sys.argv) > 1 and sys.argv[1] == "--generate":
+        if len(sys.argv) < 3:
+            print("Usage: generator_gui.py --generate BOOK.epub [BOOK.epub ...]", file=sys.stderr)
+            sys.exit(2)
+        sys.exit(run_headless(sys.argv[2:]))
     if sys.platform == "win32":
         try:
             import ctypes
