@@ -163,6 +163,55 @@ The desktop GUI operates on a **two-layer persistence architecture**:
 - **Sync test**: generate data with Python tooling, push/sync into KOReader, then confirm
   `xray_data.json` is loaded and visible as expected in plugin UI.
 
+### Required KOReader emulator check
+
+Use the **sibling `../koreader/` SDL emulator** for changes affecting reader UI,
+progress filtering, generated data, transfer, localization or packaging. Also run
+`luajit tests/reader_progress.lua` and `luajit tests/transfer.lua`. Those tests
+stub host services and cannot establish that the installed plugin works.
+
+Keep the sibling checkout read-only. Check its revision, `doc/Building.md`, `kodev`
+and `make/emulator.mk`. Reuse an existing isolated build of that revision or
+build a disposable clone on Linux or macOS (on Windows use WSL or a Linux VM).
+From the plugin root, with KOReader's build prerequisites installed:
+
+```sh
+work=$(mktemp -d)
+python tests/emulator/prepare.py "$work/profile"
+git clone --local ../koreader "$work/koreader"
+cd "$work/koreader"
+./kodev fetch-thirdparty
+./kodev build
+KO_HOME="$work/profile" ./kodev run --no-build -W 600 -H 800 -D 160 "$work/profile/book.epub"
+```
+
+For a prebuilt emulator, skip cloning and building. Use the same fresh profile.
+The helper packages the current plugin via `.github/package_plugin.py` (stage
+new runtime Lua modules by name first), installs the ZIP under `KO_HOME/plugins/`
+and creates a synthetic EPUB, local `book.sdr/xray_analysis/xray_data.json`
+and a test-only startup patch. Never install the patch in a personal profile.
+
+For headless Linux, run from the emulator directory containing `luajit` and
+`reader.lua`. When no build is available, a matching KOReader Linux bundle can
+supply native libraries, LuaJIT and fonts. Verify the same `base` revision and
+overlay the sibling's frontend, root Lua entry points, resources and plugins
+in the disposable runtime. Leave `KO_MULTIUSER`, `APPIMAGE` and `FLATPAK` unset.
+
+```sh
+KO_HOME="$work/profile" SDL_VIDEO_DRIVER=dummy SDL_AUDIO_DRIVER=dummy \
+  SDL_RENDER_DRIVER=software EMULATE_READER_W=600 EMULATE_READER_H=800 \
+  EMULATE_READER_DPI=160 ./luajit reader.lua "$work/profile/book.epub"
+```
+
+Require exit 0 and `XRAY EMULATOR PASS`. Inspect `book.png`, `menu.png` and
+`detail.png` in that profile for rendered book text, X-Ray controls and Mira's
+early description. The smoke test checks progress in both directions, note
+persistence and sync module loading. Exercise the specific changed workflow
+separately, including a real transfer for sync changes. Report the sibling
+revision, runtime, results and any untested device behavior. If blocked, name
+the missing prerequisite, run the remaining checks and mark emulator testing
+unverified.
+
 ## Release note contract (GitHub Releases)
 
 The release body is generated in `.github/workflows/release.yml` (step: **Build release notes**)
