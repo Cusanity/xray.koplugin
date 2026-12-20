@@ -19,7 +19,7 @@ jobs:
   # Job 1: Package the KOReader plugin (Lua device-side files only)
   # ---------------------------------------------------------------------------
   build-plugin:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.ver.outputs.version }}
 
@@ -37,24 +37,29 @@ jobs:
             echo "version=v${VER}-dev" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Create plugin zip
+      - name: Check desktop generator
+        run: |
+          python3 -m venv "$RUNNER_TEMP/xray-venv"
+          source "$RUNNER_TEMP/xray-venv/bin/activate"
+          python -m pip install -r requirements.txt
+          python -m pip check
+          python check_i18n.py
+          python -m unittest discover -s tests -v
+
+      - name: Create and exercise plugin zip
         run: |
           VERSION="${{ steps.ver.outputs.version }}"
           ZIP="xray.koplugin-${VERSION}.zip"
 
-          # Stage device-side files under xray.koplugin/ so the user can unzip
-          # directly into koreader/plugins/ and get the right layout.
+          python3 .github/package_plugin.py "$ZIP"
+          unzip -t "$ZIP"
           STAGING=$(mktemp -d)
-          DEST="${STAGING}/xray.koplugin"
-          mkdir -p "${DEST}/languages"
-
-           cp _meta.lua cachemanager.lua chapteranalyzer.lua \
-             characternotes.lua \
-             localization_xray.lua main.lua sync.lua xray_receiver.lua \
-             LICENSE "${DEST}/"
-          cp languages/*.po   "${DEST}/languages/"
-
-          (cd "${STAGING}" && zip -r "${GITHUB_WORKSPACE}/${ZIP}" xray.koplugin/)
+          unzip -q "$ZIP" -d "$STAGING"
+          sudo apt-get update
+          sudo apt-get install -y luajit lua-check
+          luacheck .
+          (cd "$STAGING/xray.koplugin" && luajit "$GITHUB_WORKSPACE/tests/transfer.lua")
+          (cd "$STAGING/xray.koplugin" && luajit "$GITHUB_WORKSPACE/tests/reader_progress.lua")
 
           echo "ZIP=${ZIP}" >> "$GITHUB_ENV"
           echo "Created ${ZIP} ($(du -sh "$ZIP" | cut -f1))"

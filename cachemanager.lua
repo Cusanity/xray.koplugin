@@ -285,41 +285,16 @@ end
 -- Get the appropriate description for a given reader progress
 -- descriptions: array of {percent=N, text="..."} sorted by percent ascending
 -- reader_progress: current reading position (0-100)
--- Returns: the description with highest percent <= reader_progress,
---          or the first/earliest description if reader hasn't reached any yet
+-- An earlier event may unlock a name before the first description is safe.
 function CacheManager:getDescriptionForProgress(descriptions, reader_progress)
-    if not descriptions or #descriptions == 0 then
-        return ""
-    end
-
-    -- Default to empty if no suitable description found
-    local best_text = ""
-    local best_pct = -1
-    local first_text = ""
-    local first_pct = 999
-
-    for _, entry in ipairs(descriptions) do
-        local pct = entry.percent or 0
-        local text = entry.text or ""
-
-        -- Track the first/earliest description as fallback
-        if pct < first_pct then
-            first_pct = pct
-            first_text = text
-        end
-
-        -- Find highest percent that is <= reader_progress
+    local best_text, best_pct = "", -1
+    for _, entry in ipairs(descriptions or {}) do
+        local pct = entry.percent or 100
         if pct <= reader_progress and pct > best_pct then
             best_pct = pct
-            best_text = text
+            best_text = entry.text or ""
         end
     end
-
-    -- If no description found at or before current progress, use the first available
-    if best_text == "" and first_text ~= "" then
-        return first_text
-    end
-
     return best_text
 end
 
@@ -447,78 +422,6 @@ function CacheManager:saveAnalysis(book_path, percent, json_content)
 
     logger.warn("CacheManager: Failed to save analysis for " .. percent .. "%")
     return false
-end
-
--- Search for an entity in forward caches (caches with percent > current_percent)
--- Returns: entity, entity_type, or nil, nil if not found
-function CacheManager:searchEntityInForwardCaches(book_path, current_percent, normalized_text, matchesEntityFunc)
-    if not book_path or not normalized_text or normalized_text == "" then
-        return nil, nil
-    end
-
-    local caches = self:getAvailableCaches(book_path)
-    if #caches == 0 then
-        logger.info("CacheManager: No forward caches available")
-        return nil, nil
-    end
-
-    -- Filter to only caches with percent > current_percent
-    local forward_caches = {}
-    for _, cache in ipairs(caches) do
-        if cache.percent > current_percent then
-            table.insert(forward_caches, cache)
-        end
-    end
-
-    if #forward_caches == 0 then
-        logger.info("CacheManager: No caches ahead of current position (" .. current_percent .. "%)")
-        return nil, nil
-    end
-
-    logger.info("CacheManager: Searching " .. #forward_caches .. " forward caches for: " .. normalized_text)
-
-    -- Iterate through forward caches in ascending order (already sorted by getAvailableCaches)
-    for _, cache in ipairs(forward_caches) do
-        local content = self:getAnalysis(book_path, cache.percent)
-        if content and content ~= "" then
-            local success, data = pcall(json.decode, content)
-            if success and data then
-                -- Search characters
-                if data.characters then
-                    for _, character in ipairs(data.characters) do
-                        if matchesEntityFunc(normalized_text, character.name, character.aliases) then
-                            logger.info("CacheManager: Found character '" .. character.name .. "' in " .. cache.percent .. "%.json")
-                            return character, "character"
-                        end
-                    end
-                end
-
-                -- Search locations
-                if data.locations then
-                    for _, location in ipairs(data.locations) do
-                        if matchesEntityFunc(normalized_text, location.name) then
-                            logger.info("CacheManager: Found location '" .. location.name .. "' in " .. cache.percent .. "%.json")
-                            return location, "location"
-                        end
-                    end
-                end
-
-                -- Search themes
-                if data.themes then
-                    for _, theme in ipairs(data.themes) do
-                        local theme_name = theme.term or theme.name or theme
-                        if type(theme_name) == "string" and matchesEntityFunc(normalized_text, theme_name) then
-                            logger.info("CacheManager: Found theme '" .. theme_name .. "' in " .. cache.percent .. "%.json")
-                            return theme, "theme"
-                        end
-                    end
-                end
-            end
-        end
-    end
-
-    logger.info("CacheManager: Entity not found in any forward cache")
-    return nil, nil
 end
 
 return CacheManager

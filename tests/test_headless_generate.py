@@ -31,7 +31,8 @@ class HeadlessGenerateTests(unittest.TestCase):
             capture_output=True, text=True, encoding="utf-8", timeout=120,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        info = json.loads(result.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(result.stdout.splitlines()), 1)
+        info = json.loads(result.stdout)
         self.assertEqual(
             set(info),
             {"models", "apiKeyPresent", "outputDir", "pushToDevice", "webdavUpload", "geminiBatch"},

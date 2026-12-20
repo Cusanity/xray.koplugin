@@ -7,6 +7,7 @@
 --   XRAY_DEVICE=192.168.1.100 python generator.py book.epub
 --   XRAY_DEVICE=192.168.1.100:8763 python generator.py book.epub  (custom port)
 
+local AnalysisFile = require("analysisfile")
 local socket      = require("socket")
 local lfs         = require("libs/libkoreader-lfs")
 local logger      = require("logger")
@@ -215,13 +216,11 @@ function XRayReceiver:_writeResult(json_body)
     end
 
     local out_path = analysis_dir .. "/xray_data.json"
-    local f, err = io.open(out_path, "w")
-    if not f then
-        return false, "open failed: " .. (err or "unknown")
+    if not AnalysisFile.valid(json_body) then
+        return false, self:_t("invalid_analysis")
     end
-    f:write(json_body)
-    f:close()
-
+    local ok, err = AnalysisFile.replace(out_path, json_body)
+    if not ok then return false, err end
     return true, out_path
 end
 

@@ -96,12 +96,15 @@
 /koreader/plugins/
 └── xray.koplugin/
     ├── _meta.lua
+    ├── analysisfile.lua
     ├── main.lua
     ├── cachemanager.lua
     ├── chapteranalyzer.lua
     ├── characternotes.lua
     ├── localization_xray.lua
     ├── sync.lua
+    ├── webdavapi.lua
+    ├── dropboxapi.lua
     ├── xray_receiver.lua
     ├── languages/
     │   ├── en.po
@@ -118,7 +121,7 @@
 
 ### 3. 在阅读器上使用
 
-- **菜单 → X-Ray** — 查看角色 / 地点 / 主题 / 时间线（只显示已读内容，零剧透）
+- **菜单 → X-Ray** — 默认按全书进度过滤角色、地点和时间线。角色可能先出现，之后才有可显示的描述。没有独立进度的主题、别名和摘要会等到读完已分析部分才显示。开启全文模式会显示后续内容。
 - **长按文字 → X-Ray** — 即时查看该角色 / 地点信息
 
 ---
@@ -178,7 +181,9 @@ CALIBRE_LIBRARY=/path/to/your/Calibre Library
 | **Sync** | Wi-Fi 推送到设备（从PC接收）或上传 / 下载 / 删除 WebDAV 服务器上的 X-Ray 数据 |
 | **Results** | 以树状结构浏览某本书的角色、地点、时间线、主题与摘要 |
 
-> ℹ️ 「停止」会在完成当前书籍后再停止（分块并行执行，不能中途安全取消）。
+> ℹ️ 点击「停止」后，生成器会在下一次检查进度时停止。正在执行的请求可能还需等待。再次生成时会尝试从已保存的进度恢复。
+
+升级前请备份插件、书籍的 `.sdr`、电脑端输出目录、`.env` 和 `.xray_prefs.json`。若升级失败，请恢复原插件目录并重启 KOReader。新版不会自动重算已完成的书。若旧数据的事件定位有误，可选择新的输出目录重新生成，再同步到阅读器。
 
 ---
 
@@ -190,8 +195,10 @@ CALIBRE_LIBRARY=/path/to/your/Calibre Library
 
 无需数据线或云盘，阅读器与电脑在同一 Wi-Fi 下即可：
 
-1. **阅读器**：**菜单 → X-Ray → 从PC接收**，记下显示的设备 IP（默认端口 8763）。
+1. **阅读器**：打开与电脑端所选文件对应的书，再开启 **菜单 → X-Ray → 从PC接收**，记下显示的设备 IP（默认端口 8763）。
 2. **GUI**：在 **Sync** 标签页填入设备 IP，点「立即推送」或勾选生成后自动推送。
+
+Wi-Fi 直推只会写入阅读器当前打开的书。一次只能选择一本。批量生成前请关闭自动直推，改用 WebDAV。启用自动直推并配置设备地址时，多本书的 `--generate` 请求会返回 2。
 
 ### WebDAV 同步
 

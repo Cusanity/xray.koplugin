@@ -512,6 +512,12 @@ QDialogButtonBox QPushButton {{
     font-weight: 600;
 }}
 
+QMessageBox QDialogButtonBox QPushButton,
+QMessageBox QDialogButtonBox QPushButton:default {{
+    min-width: 54px;
+    padding: 0px 12px;
+}}
+
 QWizard QPushButton {{
     border-radius: 18px;
     min-height: 36px;

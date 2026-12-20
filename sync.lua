@@ -1,6 +1,7 @@
 -- X-Ray Sync Module
 -- Handles uploading and downloading X-Ray data to/from WebDAV
 
+local AnalysisFile = require("analysisfile")
 local logger = require("logger")
 local lfs = require("libs/libkoreader-lfs")
 local ffiutil = require("ffi/util")
@@ -58,7 +59,7 @@ function Sync:listFolderAll(api, server, folder_path)
     local code, _, status = socket.skip(1, http.request(request))
     socketutil:reset_timeout()
 
-    if not code or code < 200 or code > 299 then
+    if type(code) ~= "number" or code < 200 or code > 299 then
         logger.warn("Sync: listFolderAll failed:", status or code)
         return nil
     end
@@ -285,7 +286,7 @@ function Sync:listRemoteSdrFolders(api, server, base_path)
     local code, _, status = socket.skip(1, http.request(request))
     socketutil:reset_timeout()
 
-    if not code or code < 200 or code > 299 then
+    if type(code) ~= "number" or code < 200 or code > 299 then
         logger.warn("Sync: listRemoteSdrFolders failed:", status or code)
         return nil
     end
@@ -368,18 +369,28 @@ function Sync:download(cache_manager, server, book_path, callback, force, progre
              full_url = api:getJoinedPath(server.address, remote_item.url)
         end
 
-        local code, _ = api:downloadFile(full_url, server.username, server.password, local_dest)
-
-        if type(code) == "number" and code == 200 then
-            success_count = success_count + 1
-            logger.info("Sync: Downloaded", filename)
-            return true
-        else
-            fail_count = fail_count + 1
-            logger.warn("Sync: Failed to download", filename, code)
-            table.insert(errors, filename .. " (" .. tostring(code) .. ") <- " .. full_url)
-            return false
+        local temp = local_dest .. ".part"
+        local ok, code = pcall(api.downloadFile, api, full_url, server.username, server.password, temp)
+        local reason = tostring(code)
+        if ok and code == 200 then
+            local f = io.open(temp, "rb")
+            local body = f and f:read("*a")
+            if f then f:close() end
+            if body and AnalysisFile.valid(body) then
+                local replaced, err = os.rename(temp, local_dest)
+                if replaced then
+                    success_count = success_count + 1
+                    return
+                end
+                reason = err
+            else
+                reason = self.loc:t("invalid_analysis")
+            end
         end
+        os.remove(temp)
+        fail_count = fail_count + 1
+        logger.warn("Sync: Failed to download", filename, reason)
+        table.insert(errors, filename .. " (" .. tostring(reason) .. ")")
     end
 
     -- 2. Download Analysis Files
@@ -405,20 +416,8 @@ function Sync:download(cache_manager, server, book_path, callback, force, progre
              end
         end
 
-        if force then
-            if lfs.attributes(paths.analysis_dir) then
-                logger.info("Sync: Force download requested. Deleting local analysis files.")
-                for file in lfs.dir(paths.analysis_dir) do
-                    -- Handle both legacy X%.json files and new xray_data.json
-                    if file:match("^%d+%%%.json$") or file == "xray_data.json" then
-                        os.remove(paths.analysis_dir .. "/" .. file)
-                    end
-                end
-                has_local_files = false
-            end
-        end
-
-        if has_local_files then
+        -- Keep the last usable analysis until the replacement has been verified.
+        if has_local_files and not force then
              logger.info("Sync: Local analysis files found. Skipping download of " .. #items .. " items from cloud to prevent mixing.")
                skipped_count = #items
         else
@@ -447,6 +446,9 @@ function Sync:download(cache_manager, server, book_path, callback, force, progre
                 ::continue::
             end
         end
+    else
+        fail_count = 1
+        table.insert(errors, self.loc:t("sync_listing_failed"))
     end
 
 

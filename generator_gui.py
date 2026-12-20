@@ -114,6 +114,7 @@ for _dependency_attempt in range(2):
         )
 
         import ai_client
+        from atomic_file import write_bytes
         import calibre_browser
         import copilot_auth
         import md3_theme
@@ -182,9 +183,9 @@ KEY_FIELDS: list[tuple[str, str | None, str, bool]] = (
     OPENAI_FIELDS + ANTIGRAVITY_FIELDS + CLOUD_KEY_FIELDS
 )
 
-# Maps provider key → env-var that holds the API key (excludes openai which is
-# handled via XRAY_API_KEY and may not need one for local endpoints).
+# Local OpenAI-compatible endpoints can leave their key empty.
 _PROVIDER_KEY_MAPPING: dict[str, str] = {
+    "openai": "XRAY_API_KEY",
     "claude": "CLAUDE_API_KEY",
     "groq": "GROQ_API_KEY",
     "gemini": "GEMINI_API_KEY",
@@ -780,7 +781,7 @@ class ProcessWorker(QObject):
 
     def stop(self) -> None:
         self._stop = True
-        ai_client.cancel_active_gemini_batch()
+        # Gemini polling handles remote cancellation off the GUI thread.
         _get_generator().request_stop()
 
     def run(self) -> None:
@@ -794,12 +795,13 @@ class ProcessWorker(QObject):
             ai_client.configure(selected_api=self._api, selected_model=self._model)
             ai_client.set_gemini_batch_enabled(self._use_gemini_batch)
             generator.set_use_gemini_batch(self._use_gemini_batch)
-            client = ai_client.create_client(self._api)
-            if client is None:
-                self.log.emit(
-                    tr("ERROR: Could not create AI client. Check the API key/base URL.")
-                    + "\n"
-                )
+            try:
+                client = ai_client.create_client(self._api)
+                if client is None:
+                    raise ValueError(tr("ERROR: Could not create AI client. Check the API key/base URL."))
+            except Exception as exc:
+                for path in self._paths:
+                    self.book_finished.emit(path, False, str(exc))
                 return
 
             total = len(self._paths)
@@ -814,8 +816,7 @@ class ProcessWorker(QObject):
                     jp = output_json_path(path)
                     if self._auto_push and self._device:
                         if os.path.exists(jp):
-                            generator.push_to_koreader(jp, self._device)
-                            self.pushed.emit(path, True)
+                            self.pushed.emit(path, generator.push_to_koreader(jp, self._device))
                     if (self._webdav_auto and self._webdav_cfg
                             and self._webdav_cfg.is_configured() and os.path.exists(jp)):
                         try:
@@ -830,8 +831,11 @@ class ProcessWorker(QObject):
                                 ) + "\n"
                             )
                             self.webdav_pushed.emit(path, False)
-                except generator.UserStoppedError:
-                    self.book_finished.emit(path, False, "stopped by user")
+                except generator.UserStoppedError as exc:
+                    if not self._stop:
+                        # An expired or externally cancelled provider job failed.
+                        self.book_finished.emit(path, False, str(exc))
+                        continue
                     self.log.emit("\n" + tr("=== Stopped by user ===") + "\n")
                     break
                 except Exception as e:  # noqa: BLE001 - report and continue
@@ -1239,7 +1243,7 @@ class _AddModelDialog(QDialog):
             existing = parent._key_edits.get(env_var)
             self.api_key_edit.setText(existing.text().strip() if existing else "")
         # Reload model list from cache; if empty, kick off a background fetch.
-        cached = fetch_models_for(api)
+        cached = getattr(ai_client, f"_{api}_models_cache", None)
         if cached:
             current = self.model_combo.currentText()
             self.model_combo.clear()
@@ -1389,6 +1393,8 @@ class SetupWizard(QWizard):
 
         self.w_api_key_label = QLabel(tr("API Key:"))
         self.w_api_key_edit = QLineEdit()
+        self.w_api_key_edit.setAccessibleName(tr("API Key:"))
+        self.w_api_key_label.setBuddy(self.w_api_key_edit)
         self.w_api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.w_api_key_edit.setPlaceholderText(tr("Enter API key…"))
         key_row = QHBoxLayout()
@@ -1566,7 +1572,8 @@ class SetupWizard(QWizard):
 
     def _on_wizard_provider_changed(self) -> None:
         provider = self.w_provider_combo.currentData() or "openai"
-        models = fetch_models_for(provider)
+        # Opening the wizard or changing providers must work offline.
+        models = getattr(ai_client, f"_{provider}_models_cache", None) or []
         current = self.w_model_combo.currentText().strip()
         self.w_model_combo.blockSignals(True)
         self.w_model_combo.clear()
@@ -1595,10 +1602,13 @@ class SetupWizard(QWizard):
         self.w_show_key.setVisible(needs_key)
         if needs_key and env_var in self._parent._key_edits:
             self.w_api_key_edit.setText(self._parent._key_edits[env_var].text().strip())
-            self.w_provider_hint.setText(tr("Set the API key for this provider."))
+            self.w_provider_hint.setText(
+                tr("OpenAI-compatible endpoints may work without an API key.")
+                if provider == "openai" else tr("Set the API key for this provider.")
+            )
         else:
             self.w_api_key_edit.clear()
-            self.w_provider_hint.setText(tr("OpenAI-compatible endpoints may work without an API key."))
+            self.w_provider_hint.setText(tr("Login with GitHub Copilot, then refresh models."))
         is_gemini = provider == "gemini"
         self.w_gemini_batch_chk.setVisible(is_gemini)
         if is_gemini and hasattr(self._parent, "gemini_batch_chk"):
@@ -1619,6 +1629,7 @@ class SetupWizard(QWizard):
             self._parent._key_edits[env_var].setText(self.w_api_key_edit.text().strip())
         self._parent._apply_config()
         reset_model_caches()
+        fetch_models_for(provider)
         self._on_wizard_provider_changed()
 
     def _wizard_auto_detect_calibre(self) -> None:
@@ -1699,7 +1710,7 @@ class SetupWizard(QWizard):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.w_webdav_url_edit.setText(dlg.selected_url())
 
-    def apply_to_parent(self) -> None:
+    def apply_to_parent(self) -> bool:
         provider = self.w_provider_combo.currentData() or "openai"
         model = self.w_model_combo.currentText().strip()
         provider_idx = self._parent.provider_combo.findData(provider)
@@ -1715,7 +1726,7 @@ class SetupWizard(QWizard):
                 RetryChain(entries=rows, options=self._parent._chain_options_from_ui())
             )
         else:
-            self._parent._chain_add_row(provider=provider, model=model)
+            self._parent._chain_add_row(provider=provider, model=model, lazy=True)
 
         env_var = _PROVIDER_KEY_MAPPING.get(provider, "")
         if provider in ("openai", "antigravity"):
@@ -1750,11 +1761,11 @@ class SetupWizard(QWizard):
         self._parent.webdav_pass_edit.setText(self.w_webdav_pass_edit.text())
         self._parent.webdav_autopush_chk.setChecked(self.w_webdav_auto_chk.isChecked())
 
-        self._parent._apply_config()
         self._parent._prefs["setup_wizard_launched"] = True
         self._parent._prefs["setup_wizard_seen"] = True
-        calibre_browser._save_preferences(self._parent._prefs)
+        saved = self._parent._apply_config()
         self._parent._refresh_setup_wizard_menu_action()
+        return saved
 
 
 # =============================================================================
@@ -2066,6 +2077,7 @@ class MainWindow(QMainWindow):
         # Headless runs (``--generate``) load the same saved settings into the
         # same widgets, but print instead of showing dialogs and skip startup chores.
         self._headless = headless
+        self._close_after_stop = False
         self._failed_books = 0
         self._prefs: dict[str, Any] = calibre_browser._load_preferences()
 
@@ -2123,6 +2135,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(tr("Ready"))
 
         self._load_prefs_into_ui()
+        self.webdav_auto_refresh_chk.toggled.connect(self._on_webdav_auto_refresh_toggled)
         self._on_provider_changed()
         self._refresh_copilot_auth_ui()
 
@@ -2148,7 +2161,7 @@ class MainWindow(QMainWindow):
         act_env_load = QAction(tr("Load settings from .env"), self)
         act_env_load.triggered.connect(self._load_env)
         act_env_save = QAction(tr("Save settings to .env"), self)
-        act_env_save.triggered.connect(self._save_env)
+        act_env_save.triggered.connect(self._apply_config)
         act_quit = QAction(tr("Quit"), self)
         act_quit.triggered.connect(self.close)
         file_menu.addAction(act_env_load)
@@ -2181,7 +2194,7 @@ class MainWindow(QMainWindow):
     def _set_theme(self, is_dark: bool) -> None:
         self._is_dark = is_dark
         self._prefs["is_dark"] = is_dark
-        calibre_browser._save_preferences(self._prefs)
+        self._apply_config()
         if hasattr(self, "_act_theme_light"):
             self._act_theme_light.setChecked(not is_dark)
         if hasattr(self, "_act_theme_dark"):
@@ -2201,6 +2214,7 @@ class MainWindow(QMainWindow):
         if not val and hasattr(self, "_prefs"):
             val = self._prefs.get("api_keys", {}).get(env_var, "")
         edit.setText(val)
+        edit.setAccessibleName(tr(label))
         self._key_edits[env_var] = edit
         if is_secret:
             edit.setEchoMode(QLineEdit.EchoMode.Password)
@@ -2209,6 +2223,7 @@ class MainWindow(QMainWindow):
             row.setSpacing(6)
             row.addWidget(edit, 1)
             show = QCheckBox(tr("Show"))
+            show.setAccessibleName(tr("Show {field}").format(field=tr(label)))
             show.stateChanged.connect(
                 lambda state, e=edit: e.setEchoMode(
                     QLineEdit.EchoMode.Normal if state else QLineEdit.EchoMode.Password
@@ -2458,9 +2473,6 @@ class MainWindow(QMainWindow):
             tr("Auto-refresh WebDAV status")
         )
         self.webdav_auto_refresh_chk.setChecked(False)
-        self.webdav_auto_refresh_chk.toggled.connect(
-            self._on_webdav_auto_refresh_toggled
-        )
         wd.addWidget(self.webdav_auto_refresh_chk)
         right_v.addWidget(wd_box)
         right_v.addStretch(1)
@@ -2499,7 +2511,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(calibre_box)
 
         # Storage & options
-        misc_box = QGroupBox(tr("General & Storage"))
+        misc_box = QGroupBox(tr("General & Storage").replace("&", "&&"))
         misc_form = QFormLayout(misc_box)
 
         xray_out_row = QHBoxLayout()
@@ -2536,7 +2548,7 @@ class MainWindow(QMainWindow):
 
     def _build_config_tab(self) -> QWidget:
         # Provider + model combos (kept alive for prefs/env/fallback compatibility)
-        prov_box = QGroupBox(tr("Provider & Model"))
+        prov_box = QGroupBox(tr("Provider & Model").replace("&", "&&"))
         prov_form = QFormLayout(prov_box)
         self.provider_combo = QComboBox()
         populate_provider_combo(self.provider_combo)
@@ -2580,7 +2592,7 @@ class MainWindow(QMainWindow):
         ]
 
         for i, title in enumerate(categories):
-            btn = QPushButton(title)
+            btn = QPushButton(title.replace("&", "&&"))
             btn.setProperty("role", "category-pill")
             btn.setCheckable(True)
             if i == 0:
@@ -2602,7 +2614,7 @@ class MainWindow(QMainWindow):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         scroll.setWidget(self._config_stack)
         self._config_scroll = scroll
 
@@ -2622,7 +2634,7 @@ class MainWindow(QMainWindow):
         load_env_btn.clicked.connect(self._load_env)
         save_env_btn = QPushButton(tr("Save .env"))
         save_env_btn.setProperty("role", "tonal")
-        save_env_btn.clicked.connect(self._save_env)
+        save_env_btn.clicked.connect(self._apply_config)
         btn_row.addStretch(1)
         btn_row.addWidget(load_env_btn)
         btn_row.addWidget(save_env_btn)
@@ -2725,7 +2737,9 @@ class MainWindow(QMainWindow):
         header.resizeSection(4, 80)
         layout.addWidget(self.book_table, 1)
 
-        # Single Streamlined Bottom Action Bar
+        # Separate selection from book actions so long labels fit compact windows.
+        selection_bar = QHBoxLayout()
+        selection_bar.setSpacing(8)
         bottom_bar = QHBoxLayout()
         bottom_bar.setSpacing(8)
 
@@ -2763,9 +2777,12 @@ class MainWindow(QMainWindow):
         self.delete_xray_btn.setProperty("role", "danger")
         self.delete_xray_btn.clicked.connect(self._delete_local_xray)
 
-        bottom_bar.addWidget(select_all)
-        bottom_bar.addWidget(self.book_count_label)
-        bottom_bar.addWidget(self.open_folder_btn)
+        selection_bar.addWidget(select_all)
+        selection_bar.addWidget(self.book_count_label)
+        selection_bar.addStretch(1)
+        selection_bar.addWidget(self.open_folder_btn)
+        layout.addLayout(selection_bar)
+
         bottom_bar.addWidget(webdav_menu_btn)
         bottom_bar.addWidget(self.delete_xray_btn)
         bottom_bar.addStretch(1)
@@ -3089,7 +3106,6 @@ class MainWindow(QMainWindow):
             )
         )
         hint.setWordWrap(True)
-        hint.setStyleSheet("color: #666;")
         v.addWidget(hint)
 
         self.chain_table = QTableWidget(0, len(self._CHAIN_COLS))
@@ -3104,9 +3120,9 @@ class MainWindow(QMainWindow):
             QAbstractItemView.SelectionMode.SingleSelection
         )
         hh = self.chain_table.horizontalHeader()
-        hh.setMinimumSectionSize(40)
+        hh.setMinimumSectionSize(64)
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        hh.resizeSection(0, 170)
+        hh.resizeSection(0, 146)
         hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
         hh.resizeSection(2, 65)
@@ -3116,14 +3132,16 @@ class MainWindow(QMainWindow):
         hh.resizeSection(4, 100)
         hh.setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
         hh.resizeSection(5, 92)
-        self.chain_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.chain_table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # Keep overflow reachable on small screens and for chains longer than five rows.
+        self.chain_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.chain_table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.chain_table.setMaximumWidth(1000)
         self.chain_table.setFixedHeight(provider_row_height() * 3 + 34)
         v.addWidget(self.chain_table)
 
         # Defer price fetching so startup finishes instantly without network/thread overhead
-        QTimer.singleShot(600, self._start_chain_price_fetch)
+        if not self._headless:
+            QTimer.singleShot(600, self._start_chain_price_fetch)
 
         # Row controls & options.
         row_btns = QHBoxLayout()
@@ -3141,14 +3159,13 @@ class MainWindow(QMainWindow):
         down_btn.clicked.connect(lambda: self._chain_move(1))
         for b in (add_btn, add_blank_btn, rm_btn, up_btn, down_btn):
             row_btns.addWidget(b)
-        row_btns.addSpacing(16)
         self.chain_honor_retry_after = QCheckBox(
             tr("Honor server Retry-After header on rate limits")
         )
         self.chain_honor_retry_after.setChecked(True)
-        row_btns.addWidget(self.chain_honor_retry_after)
         row_btns.addStretch(1)
         v.addLayout(row_btns)
+        v.addWidget(self.chain_honor_retry_after)
 
         # Chain-level options.
         opts_v = QVBoxLayout()
@@ -3172,19 +3189,20 @@ class MainWindow(QMainWindow):
         self.chain_inter_wait.setMinimumWidth(80)
         self.chain_inter_wait.setMaximumWidth(84)
         opt_row1.addWidget(self.chain_inter_wait)
-        opt_row1.addSpacing(12)
-        opt_row1.addWidget(QLabel(tr("When chain is exhausted:")))
+        opt_row1.addStretch(1)
+        opts_v.addLayout(opt_row1)
+        opt_row2 = QHBoxLayout()
+        opt_row2.addWidget(QLabel(tr("When chain is exhausted:")))
         self.chain_on_exhausted = QComboBox()
-        self.chain_on_exhausted.setMaximumWidth(190)
         for key, label in (
             ("raise", tr("Raise error (skip this book)")),
             ("skip", tr("Skip request (empty result)")),
             ("exit", tr("Exit the program")),
         ):
             self.chain_on_exhausted.addItem(label, key)
-        opt_row1.addWidget(self.chain_on_exhausted)
-        opt_row1.addStretch(1)
-        opts_v.addLayout(opt_row1)
+        opt_row2.addWidget(self.chain_on_exhausted)
+        opt_row2.addStretch(1)
+        opts_v.addLayout(opt_row2)
 
         v.addLayout(opts_v)
 
@@ -3800,10 +3818,7 @@ class MainWindow(QMainWindow):
             self.model_combo.setEditText(model)
         self.device_edit.setText(self._prefs.get("device", ""))
         self.autopush_chk.setChecked(bool(self._prefs.get("auto_push", False)))
-        self.webdav_url_edit.setText(self._prefs.get(
-            "webdav_url",
-            "https://cusanity.synology.me:5006/homes/cusanity/oneDrive/RESET/KOReader/xray.koplugin/xray",
-        ))
+        self.webdav_url_edit.setText(self._prefs.get("webdav_url", ""))
         self.webdav_user_edit.setText(self._prefs.get("webdav_user", ""))
         self.webdav_pass_edit.setText(self._prefs.get("webdav_pass", ""))
         self.webdav_autopush_chk.setChecked(
@@ -3844,11 +3859,10 @@ class MainWindow(QMainWindow):
         if not self._setup_wizard_has_launched():
             self._prefs["setup_wizard_launched"] = True
             self._prefs["setup_wizard_seen"] = True
-            calibre_browser._save_preferences(self._prefs)
+            self._apply_config()
             self._refresh_setup_wizard_menu_action()
         dlg = SetupWizard(self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            dlg.apply_to_parent()
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.apply_to_parent():
             self.statusBar().showMessage(tr("Setup wizard completed."), 5000)
 
     def _setup_wizard_has_launched(self) -> bool:
@@ -3981,7 +3995,7 @@ class MainWindow(QMainWindow):
         if answer == QMessageBox.StandardButton.Yes:
             self._open_setup_wizard()
 
-    def _save_prefs(self) -> None:
+    def _save_prefs(self) -> bool:
         chain = self._chain_from_ui()
         primary = chain.primary
         workers, chunk = self._limits_from_ui()
@@ -4014,17 +4028,20 @@ class MainWindow(QMainWindow):
                 },
             }
         )
-        calibre_browser._save_preferences(self._prefs)
+        if not calibre_browser._save_preferences(self._prefs):
+            self._warn(tr("Settings not saved"), tr("Could not save preferences. Check the folder and try again."))
+            return False
+        return True
 
     def _on_language_changed(self) -> None:
         """Persist the chosen language; a restart applies it everywhere."""
-        self._prefs["gui_lang"] = self.lang_combo.currentData()
-        calibre_browser._save_preferences(self._prefs)
+        if not self._apply_config():
+            return
         self.statusBar().showMessage(
             tr("Language changed. Restart the app to apply."), 6000
         )
 
-    def _apply_config(self, save_env: bool = True) -> None:
+    def _apply_config(self) -> bool:
         """Push the UI's key/endpoint values into the backend modules."""
         for env_var, attr, _label, _secret in KEY_FIELDS:
             if env_var in self._key_edits:
@@ -4057,11 +4074,15 @@ class MainWindow(QMainWindow):
             consolidate_batch_size=self.consolidation_spin.value(),
             consolidate_batch_dynamic=self.consolidation_dynamic_chk.isChecked(),
         )
-        self._save_prefs()
-        if save_env:
-            self._save_env(show_status=False)
+        # Keep preferences as a fallback even when .env is read-only.
+        prefs_saved = self._save_prefs()
+        env_saved = self._save_env(show_status=False)
         self._on_provider_changed()
+        if not (prefs_saved and env_saved):
+            self.statusBar().showMessage(tr("Settings not saved"))
+            return False
         self.statusBar().showMessage(tr("Settings applied."), 4000)
+        return True
 
     def _load_env(self) -> None:
         path = os.path.join(_SCRIPT_DIR, ".env")
@@ -4091,17 +4112,23 @@ class MainWindow(QMainWindow):
                         self.xray_output_edit.setText(value)
                     elif key == "XRAY_MODEL":
                         self.model_combo.setEditText(value)
+                        rows = self._chain_rows()
+                        if rows and value:
+                            rows[0].model = value
+                            self._populate_chain_table(RetryChain(
+                                entries=rows, options=self._chain_options_from_ui()
+                            ))
                     elif key == "GEMINI_USE_BATCH_API":
                         val = value.lower() in ("1", "true", "yes", "on")
                         if hasattr(self, "gemini_batch_chk"):
                             self.gemini_batch_chk.setChecked(val)
-        except OSError as e:
-            QMessageBox.warning(self, tr("Load .env failed"), str(e))
+        except (OSError, UnicodeError) as e:
+            self._warn(tr("Load .env failed"), str(e))
             return
-        self._apply_config(save_env=False)
-        self.statusBar().showMessage(tr("Loaded settings from .env"), 4000)
+        if self._apply_config():
+            self.statusBar().showMessage(tr("Loaded settings from .env"), 4000)
 
-    def _save_env(self, show_status: bool = True) -> None:
+    def _save_env(self, show_status: bool = True) -> bool:
         path = os.path.join(_SCRIPT_DIR, ".env")
         managed_values: dict[str, str] = {}
         for env_var, _attr, _label, _secret in KEY_FIELDS:
@@ -4127,54 +4154,28 @@ class MainWindow(QMainWindow):
                 "true" if self.gemini_batch_chk.isChecked() else "false"
             )
 
-        if os.path.exists(path):
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    existing_lines = f.readlines()
-                written_keys: set[str] = set()
-                new_lines: list[str] = []
-                for line in existing_lines:
-                    stripped = line.strip()
-                    if stripped and not stripped.startswith("#") and "=" in stripped:
-                        k, _, _ = stripped.partition("=")
-                        k = k.strip()
-                        if k in managed_values:
-                            new_lines.append(f"{k}={managed_values[k]}\n")
-                            written_keys.add(k)
-                            continue
-                    new_lines.append(line)
-                for k, v in managed_values.items():
-                    if k not in written_keys:
-                        new_lines.append(f"{k}={v}\n")
-                with open(path, "w", encoding="utf-8") as f:
-                    f.writelines(new_lines)
-            except OSError as e:
-                QMessageBox.warning(self, tr("Save .env failed"), str(e))
-                return
-        else:
+        try:
             lines = ["# X-Ray Generator Configuration (written by GUI)"]
-            for k, v in managed_values.items():
-                if v or k in (
-                    "XRAY_API_BASE",
-                    "XRAY_API_KEY",
-                    "ANTIGRAVITY_API_BASE",
-                    "ANTIGRAVITY_API_KEY",
-                    "CALIBRE_LIBRARY",
-                    "XRAY_MODEL",
-                ):
-                    lines.append(f"{k}={v}")
-            try:
-                with open(path, "w", encoding="utf-8") as f:
-                    f.write("\n".join(lines) + "\n")
-            except OSError as e:
-                QMessageBox.warning(self, tr("Save .env failed"), str(e))
-                return
-
-        self._save_prefs()
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as f:
+                    lines = f.read().splitlines()
+            written: set[str] = set()
+            for index, line in enumerate(lines):
+                key, sep, _ = line.partition("=")
+                key = key.strip()
+                if sep and key in managed_values:
+                    lines[index] = f"{key}={managed_values[key]}"
+                    written.add(key)
+            lines.extend(f"{k}={v}" for k, v in managed_values.items() if k not in written)
+            write_bytes(path, ("\n".join(lines) + "\n").encode("utf-8"))
+        except (OSError, UnicodeError) as e:
+            self._warn(tr("Save .env failed"), str(e))
+            return False
         if show_status:
             self.statusBar().showMessage(
                 tr("Saved settings to {path}").format(path=path), 5000
             )
+        return True
 
     def _browse_calibre(self) -> None:
         d = QFileDialog.getExistingDirectory(
@@ -4595,8 +4596,7 @@ class MainWindow(QMainWindow):
 
     def _on_webdav_auto_refresh_toggled(self, enabled: bool) -> None:
         """Persist Books-tab WebDAV auto-refresh preference and optionally refresh now."""
-        self._prefs["webdav_auto_refresh_books"] = bool(enabled)
-        calibre_browser._save_preferences(self._prefs)
+        self._apply_config()
         if enabled and self.book_table.rowCount() > 0:
             self._refresh_webdav_status()
 
@@ -4720,9 +4720,12 @@ class MainWindow(QMainWindow):
 
         device = plan["device"]
         auto_push = plan["auto_push"]
+        if auto_push and device and len(paths) > 1:
+            self._warn_multiple_push()
+            return False
         webdav_cfg = plan["webdav_cfg"]
         webdav_auto = plan["webdav_auto"]
-        self._save_prefs()
+        self._failed_books = 0
 
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
@@ -4757,8 +4760,9 @@ class MainWindow(QMainWindow):
 
     def _stop_analysis(self) -> None:
         if self._proc_worker is not None:
-            self._proc_worker.stop()
             self.stop_btn.setEnabled(False)
+            self.overall_label.setText(tr("Stopping…"))
+            self._proc_worker.stop()
             self._append_log(tr("Stop requested — stopping as soon as possible…\n"))
 
     def _on_book_started(self, path: str, index: int, total: int) -> None:
@@ -4807,13 +4811,23 @@ class MainWindow(QMainWindow):
     def _on_batch_finished(self) -> None:
         if self._proc_thread is not None:
             self._proc_thread.wait()
+        stopped = self._proc_worker is not None and self._proc_worker._stop
         self._proc_thread = None
         self._proc_worker = None
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
-        self.overall_label.setText(tr("Batch complete"))
-        self._append_log(tr("=== Batch complete ===\n"))
-        self.statusBar().showMessage(tr("Batch complete."), 5000)
+        if stopped:
+            summary = tr("Batch stopped")
+        elif self._failed_books:
+            summary = tr("Batch finished with {n} failed book(s)").format(n=self._failed_books)
+        else:
+            summary = tr("Batch complete")
+        self.overall_label.setText(summary)
+        self._append_log("=== " + summary + " ===\n")
+        self.statusBar().showMessage(summary, 5000)
+        if self._close_after_stop:
+            self.close()
+            return
         if self._headless:
             QApplication.quit()
             return
@@ -4895,8 +4909,17 @@ class MainWindow(QMainWindow):
         if hasattr(self, "device_config_status"):
             self.device_config_status.setText(res)
 
+    def _warn_multiple_push(self) -> None:
+        self._warn(
+            tr("One book at a time"),
+            tr("Wi-Fi push writes to the open book. Select just that book, or turn off auto-push and use WebDAV for batches."),
+        )
+
     def _push_selected(self) -> None:
         paths = self._selected_paths()
+        if len(paths) > 1:
+            self._warn_multiple_push()
+            return
         if not paths:
             QMessageBox.information(self, tr("No selection"), tr("Select a book in the Books tab."))
             return
@@ -4954,7 +4977,7 @@ class MainWindow(QMainWindow):
         dlg = WebDavFolderDialog(cfg, parent=self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.webdav_url_edit.setText(dlg.selected_url())
-            self._save_prefs()
+            self._apply_config()
 
     def _test_webdav(self) -> None:
         cfg = self._webdav_config()
@@ -4978,7 +5001,7 @@ class MainWindow(QMainWindow):
             self.webdav_status_label.setText(res)
         if hasattr(self, "transfer_webdav_status"):
             self.transfer_webdav_status.setText(res)
-        self._save_prefs()
+        self._apply_config()
 
     def _all_paths(self) -> list[str]:
         """Every book path currently listed in the Books table."""
@@ -5139,7 +5162,7 @@ class MainWindow(QMainWindow):
         if self._webdav_thread is not None:
             self.statusBar().showMessage(tr("WebDAV is busy…"), 3000)
             return
-        self._save_prefs()
+        self._apply_config()
         self.tabs.setCurrentIndex(2)  # show the log
         n = len(paths)
         msg = (
@@ -5302,10 +5325,11 @@ class MainWindow(QMainWindow):
             if reply != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
-            if self._proc_worker is not None:
-                self._proc_worker.stop()
-            self._proc_thread.quit()
-            self._proc_thread.wait(3000)
+            # Wait for worker cleanup even during a slow provider call.
+            self._close_after_stop = True
+            self._stop_analysis()
+            event.ignore()
+            return
         self._apply_config()
         event.accept()
 

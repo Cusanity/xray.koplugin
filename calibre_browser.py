@@ -12,6 +12,7 @@ import shutil
 import sqlite3
 from typing import Any
 
+from atomic_file import write_bytes
 from epub_reader import parse_metadata_opf
 from text_utils import XML_NS_OPF
 
@@ -35,13 +36,13 @@ def _load_preferences() -> dict[str, Any]:
     return {}
 
 
-def _save_preferences(prefs: dict[str, Any]) -> None:
-    """Save preferences to JSON file."""
+def _save_preferences(prefs: dict[str, Any]) -> bool:
+    """Keep the previous preferences intact if the write fails."""
     try:
-        with open(_PREFS_FILE, "w", encoding="utf-8") as f:
-            json.dump(prefs, f, ensure_ascii=False, indent=2)
+        write_bytes(_PREFS_FILE, json.dumps(prefs, ensure_ascii=False, indent=2).encode("utf-8"))
     except OSError:
-        pass  # Silent fail - preferences are not critical
+        return False
+    return True
 
 
 # =============================================================================

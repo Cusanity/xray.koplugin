@@ -89,6 +89,7 @@ def get_xray_base_dir() -> str:
 # =============================================================================
 
 import ai_client
+from atomic_file import write_bytes
 from ai_client import (
     AI_TIMEOUT_SECONDS,
     AVAILABLE_MODELS,
@@ -189,7 +190,6 @@ def request_stop() -> None:
     """Signal that the user wants to stop immediately. Thread-safe."""
     global _stop_requested
     _stop_requested = True
-    ai_client.cancel_active_gemini_batch()
 
 
 def _fatal_stop(message: str = "X-Ray chunk processing failed") -> NoReturn:
@@ -508,6 +508,25 @@ def restore_master_from_checkpoint(
     )
 
 
+def _unique_anchor_position(
+    text: str, anchor: str, ranges: list[SpineRange] | None
+) -> tuple[SpineRange, int] | None:
+    """Search source text only, excluding generated headers and separators."""
+    if not anchor or not ranges:
+        return None
+    match = None
+    for sr in ranges:
+        start = sr.get("chunk_text_start", 0)
+        end = start + sr["abs_end"] - sr["abs_start"]
+        pos = text.find(anchor, start, end)
+        if pos < 0:
+            continue
+        if match is not None or text.find(anchor, pos + 1, end) >= 0:
+            return None
+        match = (sr, pos - start)
+    return match
+
+
 def _annotate_events_for_chunk(
     characters: list,
     chunk_text: str,
@@ -522,25 +541,14 @@ def _annotate_events_for_chunk(
     The AI returns an ``anchor`` field — a verbatim quote from the source
     text. We locate that quote in ``chunk_text`` to get an exact character
     position, then derive both ``absolute_percent`` and ``xref`` from it.
-    Falls back to mid-chunk when the anchor is absent or not found.
+    Defer uncertain matches until the chunk ends to avoid early revelations.
     """
     for char in characters:
         for event in char.get("events", []):
             anchor = (event.get("anchor") or "").strip()
-            pos = chunk_text.find(anchor) if anchor else -1
-
-            if pos >= 0 and spine_ranges:
-                # Find which spine range the anchor falls in by chunk_text offset.
-                found_sr = spine_ranges[-1]  # default to last range
-                for sr in spine_ranges:
-                    ct_start = sr.get("chunk_text_start", 0)
-                    ct_end = ct_start + (sr["abs_end"] - sr["abs_start"])
-                    if pos < ct_end:
-                        found_sr = sr
-                        break
-
-                ct_start = found_sr.get("chunk_text_start", 0)
-                within_slice = max(0, pos - ct_start)
+            match = _unique_anchor_position(chunk_text, anchor, spine_ranges)
+            if match:
+                found_sr, within_slice = match
                 chapter_offset = (
                     (found_sr["abs_start"] - found_sr.get("chapter_abs_start", found_sr["abs_start"]))
                     + within_slice
@@ -564,15 +572,12 @@ def _annotate_events_for_chunk(
                     start_pct + frac * (end_pct - start_pct), 1
                 )
             else:
-                # Anchor missing or not found — fall back to mid-chunk.
-                if anchor and pos < 0:
+                if anchor:
                     event["_anchor_miss"] = True  # debug flag, not persisted
-                mid_frac = 0.5
-                event["absolute_percent"] = round(
-                    start_pct + mid_frac * (end_pct - start_pct), 1
-                )
+                event["absolute_percent"] = end_pct
+                event.pop("xref", None)
                 if spine_ranges and abs_end > abs_start:
-                    xref = _compute_xref(50.0, abs_start, abs_end, spine_ranges)
+                    xref = _compute_xref(100.0, abs_start, abs_end, spine_ranges)
                     if xref:
                         event["xref"] = xref
 
@@ -1066,13 +1071,16 @@ def _calculate_start_step(
             )
             return 1
 
-        for idx, (_, _, end_pos, _) in enumerate(chunks):
-            chunk_pct = int((end_pos / total_len) * 100)
-            if chunk_pct >= resume_pct:
-                start_step = idx + 2
-                break
-        else:
-            start_step = total_chunks + 1
+        # Checkpoints use ceil, not floor. A changed chunk size or multiple
+        # boundaries at the same percentage makes the resume point ambiguous.
+        matches = [
+            idx for idx, (_, _, end_pos, _) in enumerate(chunks)
+            if math.ceil(end_pos * 100 / total_len) == resume_pct
+        ]
+        if len(matches) != 1:
+            print("Checkpoint no longer matches a unique chunk. Rebuilding from cache.")
+            return 1
+        start_step = matches[0] + 2
 
         restore_master_from_checkpoint(master, resume_data, title, author)
 
@@ -1102,9 +1110,8 @@ def process_book(target_path: str, client: Any, selected_model: str) -> None:
     reader = EpubReader(target_path)
     chapters, title, author = reader.get_chapters()
 
-    if not chapters:
-        print("Failed to extract chapters.")
-        return
+    if not chapters or not any(text.strip() for _, text, _ in chapters):
+        raise FatalChunkError(f"Failed to extract readable chapters from {target_path}")
 
     total_len = sum(len(text) for _, text, _ in chapters)
     print(f"Total text length: {total_len} characters")
@@ -1258,6 +1265,9 @@ def process_book(target_path: str, client: Any, selected_model: str) -> None:
                     finished_job, uncached_tasks, model=selected_model
                 )
             except UserStoppedError:
+                # A stop during submission or a status callback can bypass
+                # the poller's cancellation check. Keep network I/O here.
+                ai_client.cancel_active_gemini_batch()
                 raise
             except Exception as e:
                 print(f"  [Gemini Batch] Error during batch processing: {e}")
@@ -1306,8 +1316,7 @@ def process_book(target_path: str, client: Any, selected_model: str) -> None:
         missing_tasks = [
             task
             for task in chunk_tasks
-            if task["chunk_text"].strip()
-            and task["chunk_index"] not in chunk_results
+            if not chunk_results.get(task["chunk_index"])
         ]
         if missing_tasks:
             missing_indexes = ", ".join(
@@ -1363,8 +1372,7 @@ def process_book(target_path: str, client: Any, selected_model: str) -> None:
 
                 output_data = master.to_output_json(task["end_pct"])
                 filename = os.path.join(output_dir, "xray_data.json")
-                with open(filename, "w", encoding="utf-8") as f:
-                    json.dump(output_data, f, ensure_ascii=False, indent=2)
+                _write_analysis(filename, output_data)
                 print(f"  Saved {filename}")
 
                 emit_progress(
@@ -1375,10 +1383,9 @@ def process_book(target_path: str, client: Any, selected_model: str) -> None:
                     op="saved_checkpoint",
                 )
             else:
-                print(f"  [Chunk {idx}] Skipped due to missing data.")
+                raise FatalChunkError(f"No usable analysis result for chunk {idx}")
     else:
         # Execute chunks in parallel but merge in order
-        missing_chunk_indexes: list[int] = []
         with concurrent.futures.ThreadPoolExecutor(
             max_workers=get_max_workers()
         ) as executor:
@@ -1448,8 +1455,7 @@ def process_book(target_path: str, client: Any, selected_model: str) -> None:
 
                         output_data = master.to_output_json(task["end_pct"])
                         filename = os.path.join(output_dir, "xray_data.json")
-                        with open(filename, "w", encoding="utf-8") as f:
-                            json.dump(output_data, f, ensure_ascii=False, indent=2)
+                        _write_analysis(filename, output_data)
                         print(f"  Saved {filename}")
 
                         emit_progress(
@@ -1460,17 +1466,14 @@ def process_book(target_path: str, client: Any, selected_model: str) -> None:
                             op="saved_checkpoint",
                         )
                     else:
-                        print(f"  [Chunk {idx}] Skipped due to AI failure/filtering.")
-                        missing_chunk_indexes.append(idx)
+                        raise FatalChunkError(f"No usable analysis result for chunk {idx}")
                 except Exception as e:
-                    print(f"  [Chunk {idx}] Fatal Error in worker: {e}")
-                    missing_chunk_indexes.append(idx)
-
-        if missing_chunk_indexes:
-            missing_indexes = ", ".join(str(idx) for idx in missing_chunk_indexes)
-            raise FatalChunkError(
-                "No usable analysis result for chunk(s): " + missing_indexes
-            )
+                    # Never advance a checkpoint past a failed chunk.
+                    for pending in futures.values():
+                        pending.cancel()
+                    if isinstance(e, UserStoppedError):
+                        raise
+                    raise FatalChunkError(f"Chunk {idx} failed: {e}") from e
 
     emit_progress(
         book=title, pct=100, chunk=total_chunks, total=total_chunks, op="finalizing"
@@ -1481,7 +1484,7 @@ def process_book(target_path: str, client: Any, selected_model: str) -> None:
     )
 
 
-def push_to_koreader(json_path: str, device: str) -> None:
+def push_to_koreader(json_path: str, device: str) -> bool:
     """Push xray_data.json to a running KOReader XRayReceiver via plain HTTP POST.
 
     device — 'ip' or 'ip:port' (default port 8763).
@@ -1489,31 +1492,38 @@ def push_to_koreader(json_path: str, device: str) -> None:
     """
     import socket as _socket
 
-    host, _, port_str = device.partition(":")
-    port = int(port_str) if port_str else 8763
-
-    with open(json_path, "rb") as f:
-        body = f.read()
-
-    request = (
-        "POST /xray_result HTTP/1.0\r\n"
-        "Content-Type: application/json\r\n"
-        f"Content-Length: {len(body)}\r\n"
-        "\r\n"
-    ).encode() + body
-
-    print(f"\nPushing xray_data.json to KOReader at {host}:{port}…")
     try:
+        host, separator, port_str = device.strip().partition(":")
+        port = int(port_str) if separator else 8763
+        if not host or not 1 <= port <= 65535:
+            raise ValueError("Expected a device address and optional port between 1 and 65535")
+        with open(json_path, "rb") as f:
+            body = f.read()
+        request = (
+            "POST /xray_result HTTP/1.0\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "\r\n"
+        ).encode() + body
+        print(f"\nPushing xray_data.json to KOReader at {host}:{port}…")
         with _socket.create_connection((host, port), timeout=15) as s:
             s.sendall(request)
-            response = s.recv(256).decode(errors="ignore")
-            if "200" in response:
+            with s.makefile("rb") as stream:
+                response = stream.readline(256).decode(errors="replace").strip()
+            if response.split()[:2] in (["HTTP/1.0", "200"], ["HTTP/1.1", "200"]):
                 print("✓ X-Ray data pushed to device successfully.")
+                return True
             else:
                 print(f"⚠ Device responded: {response[:80]}")
-    except Exception as e:
+    except (OSError, ValueError) as e:
         print(f"✗ Push failed: {e}")
         print("  Ensure KOReader has 'Receive from PC' active (X-Ray → Cloud Sync).")
+    return False
+
+
+def _write_analysis(filename: str, data: dict[str, Any]) -> None:
+    """Keep the last usable checkpoint until its replacement is complete."""
+    write_bytes(filename, json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
 
 
 def _finalize_output(master: MasterData, output_dir: str) -> None:
@@ -1527,8 +1537,7 @@ def _finalize_output(master: MasterData, output_dir: str) -> None:
     print(f"\n=== Final Analysis: {len(final_data['timeline'])} timeline events ===")
 
     filename = os.path.join(output_dir, "xray_data.json")
-    with open(filename, "w", encoding="utf-8") as f:
-        json.dump(final_data, f, ensure_ascii=False, indent=2)
+    _write_analysis(filename, final_data)
     print(f"\nSaved final analysis to {filename}")
 
     print("\n=== Done! ===")
@@ -1588,12 +1597,12 @@ def _ask_koreader_device() -> str | None:
     return device if cont == "y" else None
 
 
-def _push_all_to_koreader(target_paths: list[str], device: str) -> None:
+def _push_all_to_koreader(target_paths: list[str], device: str, *, confirm_book: bool = False) -> None:
     """Push xray_data.json for each processed book to the given KOReader device."""
     xray_base_dir = get_xray_base_dir()
 
     for i, path in enumerate(target_paths):
-        if len(target_paths) > 1:
+        if confirm_book or len(target_paths) > 1:
             print(f"\nBook {i + 1}/{len(target_paths)}: {os.path.basename(path)}")
             print("  Open this book on KOReader, then press Enter to push\u2026")
             try:
@@ -1754,22 +1763,24 @@ def main() -> None:
         print(f"\n=== Batch Processing {len(target_paths)} Books ===")
         print(f"API: {selected_api} | Model: {selected_model}")
 
+        completed_paths = []
         for i, path in enumerate(target_paths):
             print(f"\n{'#' * 60}")
             print(f"Processing Book {i + 1}/{len(target_paths)}")
             print(f"{'#' * 60}")
             try:
                 process_book(path, client, selected_model)
+                completed_paths.append(path)
             except Exception as e:
                 print(f"\nERROR processing {path}: {e}")
                 import traceback
 
                 traceback.print_exc()
 
-        print("\nBatch processing complete.")
+        print(f"\nBatch processing complete. {len(completed_paths)}/{len(target_paths)} succeeded.")
 
-        if koreader_device:
-            _push_all_to_koreader(target_paths, koreader_device)
+        if koreader_device and completed_paths:
+            _push_all_to_koreader(completed_paths, koreader_device, confirm_book=len(target_paths) > 1)
 
 
 if __name__ == "__main__":

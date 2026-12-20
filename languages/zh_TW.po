@@ -68,6 +68,24 @@ msgstr "顯示選項"
 msgid "menu_about"
 msgstr "關於"
 
+msgid "cloud_sync_unavailable"
+msgstr "請啟用 KOReader 雲端儲存外掛程式後再同步。"
+
+msgid "unread_material"
+msgstr "此內容包含未讀部分。繼續閱讀或開啟全文模式即可查看。"
+
+msgid "invalid_analysis"
+msgstr "X-Ray 資料無效。請檢查檔案後重試。"
+
+msgid "sync_listing_failed"
+msgstr "無法列出遠端檔案。請檢查連線和資料夾。"
+
+msgid "sync_error_details"
+msgstr "錯誤詳情："
+
+msgid "sync_more_errors"
+msgstr "另有 %d 個錯誤。"
+
 msgid "menu_cloud_sync"
 msgstr "雲端同步"
 

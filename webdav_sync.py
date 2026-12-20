@@ -18,6 +18,7 @@ common self-hosted stacks (Nextcloud, Apache mod_dav, rclone serve, …).
 from __future__ import annotations
 
 import base64
+import json
 import os
 import ssl
 import urllib.error
@@ -25,6 +26,8 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any
+
+from atomic_file import write_bytes
 
 # Status codes returned by :func:`book_status` (mapped to labels/colors in the GUI).
 STATUS_UNCONFIGURED = "unconfigured"  # no server set
@@ -223,9 +226,17 @@ def download_book(cfg: WebDavConfig, sdr_name: str, local_dest: str) -> None:
         raise WebDavError("Remote xray_data.json not found.")
     if status != 200:
         raise WebDavError(f"Download failed ({status}).")
-    os.makedirs(os.path.dirname(local_dest), exist_ok=True)
-    with open(local_dest, "wb") as f:
-        f.write(body)
+    try:
+        data = json.loads(body)
+    except (ValueError, UnicodeError) as exc:
+        raise WebDavError("Invalid X-Ray JSON. Check the remote file and retry.") from exc
+    fields = ("characters", "locations", "timeline", "themes")
+    if not isinstance(data, dict) or not any(key in data for key in fields) or any(
+        not isinstance(data[key], list) for key in fields if key in data
+    ):
+        raise WebDavError("Expected X-Ray data. Check the remote folder and retry.")
+    os.makedirs(os.path.dirname(os.path.abspath(local_dest)), exist_ok=True)
+    write_bytes(local_dest, body)
 
 
 def delete_book(cfg: WebDavConfig, sdr_name: str) -> None:

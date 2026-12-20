@@ -20,17 +20,22 @@
    koreader/plugins/
    └── xray.koplugin/
        ├── _meta.lua
+       ├── analysisfile.lua
        ├── cachemanager.lua
        ├── chapteranalyzer.lua
        ├── characternotes.lua
        ├── localization_xray.lua
        ├── main.lua
        ├── sync.lua
+       ├── webdavapi.lua
+       ├── dropboxapi.lua
        ├── xray_receiver.lua
        ├── LICENSE
        └── languages/
    ```
 3. 重启 KOReader
+
+升级前请备份原插件目录和书籍的 .sdr 目录。请完整解压插件，避免遗漏同步模块。Wi-Fi 直推前，先在阅读器上打开对应书籍。批量传输请使用 WebDAV。
 
 ### 电脑端生成器（从源码运行）
 
@@ -63,3 +68,4 @@ Windows PowerShell 激活虚拟环境：
 - KOReader menu shows `X-Ray` entry.
 - Opening `X-Ray` displays entities for already-read content.
 - Optional: push or sync `xray_data.json` from desktop tooling.
+- For Wi-Fi push, open the matching book first and send one book at a time. Use WebDAV for batches. If an update fails, restore the previous plugin folder and restart KOReader.

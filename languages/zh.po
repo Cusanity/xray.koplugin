@@ -69,6 +69,24 @@ msgstr "显示选项"
 msgid "menu_about"
 msgstr "关于"
 
+msgid "cloud_sync_unavailable"
+msgstr "请启用 KOReader 云端存储插件后再同步。"
+
+msgid "unread_material"
+msgstr "此内容包含未读部分。继续阅读或开启全文模式即可查看。"
+
+msgid "invalid_analysis"
+msgstr "X-Ray 数据无效。请检查文件后重试。"
+
+msgid "sync_listing_failed"
+msgstr "无法列出远程文件。请检查连接和文件夹。"
+
+msgid "sync_error_details"
+msgstr "错误详情："
+
+msgid "sync_more_errors"
+msgstr "另有 %d 个错误。"
+
 msgid "menu_cloud_sync"
 msgstr "云端同步"
 

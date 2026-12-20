@@ -13,9 +13,9 @@ local PluginShare = require("pluginshare")
 local Dispatcher = require("dispatcher")
 local Event = require("ui/event")
 
-local function newSync()
+local function newSync(loc)
     local Sync = require("sync")
-    return Sync:new()
+    return Sync:new{ loc = loc }
 end
 
 -- prioritize xray in the tools menu
@@ -284,41 +284,25 @@ function XRayPlugin:getReaderProgress()
         return 100
     end
 
-    -- Try to get progress from the view module (works for EPUBs)
-    if self.ui and self.ui.view and self.ui.view.footer then
-        local footer = self.ui.view.footer
-        if footer.progress_bar and footer.progress_bar.percentage then
-            local pct = math.floor(footer.progress_bar.percentage * 100)
-            logger.dbg("XRayPlugin: getReaderProgress from footer:", pct)
-            return pct
+    -- The footer progress bar may show chapter progress instead of book progress.
+    local doc = self.ui and self.ui.document
+    if doc and doc.getCurrentPage and doc.getPageCount then
+        local current, total = doc:getCurrentPage(), doc:getPageCount()
+        if current and total and total > 1 then
+            return math.floor(current * 100 / total)
         end
     end
-
-    -- Try to get from document
-    if self.ui and self.ui.document then
-        local doc = self.ui.document
-        local current = doc:getCurrentPage() or 1
-        local total = doc:getPageCount() or 1
-        if total > 1 then
-            local pct = math.floor((current / total) * 100)
-            logger.dbg("XRayPlugin: getReaderProgress from document:", pct, current, "/", total)
-            return pct
-        end
+    local footer = self.ui and self.ui.view and self.ui.view.footer
+    if footer and footer.percent_finished then
+        return math.floor(footer.percent_finished * 100)
     end
 
-    -- Try to get from rolling module (EPUBs)
-    if self.ui and self.ui.rolling then
-        local pos = self.ui.rolling:getProgress()
-        if pos then
-            local pct = math.floor(pos * 100)
-            logger.dbg("XRayPlugin: getReaderProgress from rolling:", pct)
-            return pct
-        end
-    end
+    -- Missing progress must never silently enable Full Text Mode.
+    return 0
+end
 
-    -- Default to 100 if unavailable (show all descriptions)
-    logger.dbg("XRayPlugin: getReaderProgress defaulting to 100")
-    return 100
+function XRayPlugin:onDocumentRerendered()
+    self._chapter_page_cache = nil
 end
 
 -- Compute the KOReader page number for a spine xref.
@@ -327,7 +311,12 @@ function XRayPlugin:getPageForXref(xref)
     if not xref or not self.ui or not self.ui.rolling or not self.ui.document then
         return nil
     end
-    local spine = xref.spine or 0
+    local spine = xref.spine
+    if type(spine) ~= "number" or spine < 0 or spine % 1 ~= 0
+            or type(xref.offset) ~= "number" or type(xref.chapter_len) ~= "number"
+            or xref.chapter_len <= 0 or xref.offset < 0 or xref.offset > xref.chapter_len then
+        return nil
+    end
     -- Cache chapter start/end pages by spine index to avoid repeated C++ calls.
     if not self._chapter_page_cache then self._chapter_page_cache = {} end
     if not self._chapter_page_cache[spine] then
@@ -344,74 +333,49 @@ function XRayPlugin:getPageForXref(xref)
     end
     local bounds = self._chapter_page_cache[spine]
     local chapter_pages = math.max(1, bounds[2] - bounds[1])
-    local ratio = (xref.chapter_len or 0) > 0 and (xref.offset / xref.chapter_len) or 0
-    return bounds[1] + math.floor(ratio * chapter_pages)
+    local ratio = xref.offset / xref.chapter_len
+    -- Generator offsets can equal chapter_len. Stay on the last page of this chapter.
+    return math.min(bounds[2] - 1, bounds[1] + math.floor(ratio * chapter_pages)), bounds[1], bounds[2]
 end
 
--- Check if an entity (character, location, etc.) is visible at current progress
+-- Untimed material (e.g. the combined summary and plain theme names)
+-- covers the entire analyzed range, including any chapters still unread.
+function XRayPlugin:isAnalysisVisible(progress)
+    return progress >= (self.xray_data and self.xray_data.analysis_progress or 100)
+end
+
 function XRayPlugin:isEntityVisible(entity, progress)
     if not entity then return false end
+    if progress >= 100 then return true end
+    if type(entity) == "string" then return self:isAnalysisVisible(progress) end
 
-    -- 0. xref-based page check (timeline events with new-format data).
-    -- More accurate than percent because it uses KOReader's own page mapping.
-    -- Skip when progress == 100 (全文模式 / Full Analysis), which should show everything.
-    if entity.xref and progress < 100 and self.ui and self.ui.rolling and self.ui.document then
-        local entity_page = self:getPageForXref(entity.xref)
-        if entity_page then
-            return entity_page <= self.ui.document:getCurrentPage()
+    -- Prefer the live page mapping. An unresolved reference without a
+    -- percentage is not evidence that an event happened at the beginning.
+    if entity.xref then
+        local page = self:getPageForXref(entity.xref)
+        if page then return page <= self.ui.document:getCurrentPage() end
+    end
+    if entity.percent then return entity.percent <= progress end
+    if entity.xref then return false end
+
+    for _, desc in ipairs(entity.descriptions or {}) do
+        if desc.percent and desc.percent <= progress then return true end
+    end
+    for _, event in ipairs(entity.events or {}) do
+        if self:isEntityVisible(event, progress) then return true end
+    end
+    return not entity.descriptions and not entity.events and self:isAnalysisVisible(progress)
+end
+
+function XRayPlugin:getVisibleCharacters()
+    local progress = self:getReaderProgress()
+    local visible = {}
+    for _, char in ipairs(self.characters or {}) do
+        if self:isEntityVisible(char, progress) then
+            table.insert(visible, char)
         end
     end
-
-    -- 1. Check top-level percent (legacy timeline events / manually set)
-    -- If it exists, it must be <= progress
-    if entity.percent then
-        return entity.percent <= progress
-    end
-
-    -- 2. Check descriptions (formatted as array of {percent, text})
-    if entity.descriptions and #entity.descriptions > 0 then
-        for _, desc in ipairs(entity.descriptions) do
-            if (desc.percent or 0) <= progress then
-                return true
-            end
-        end
-        -- If none are visible, entity is hidden (unless it has events)
-    elseif entity.description then
-        -- Legacy single description = always visible
-        return true
-    end
-
-    -- 3. Check events: use xref-based page comparison when available, else percent fallback
-    if entity.events and #entity.events > 0 then
-        for _, evt in ipairs(entity.events) do
-            if evt.xref and progress < 100 and self.ui and self.ui.rolling and self.ui.document then
-                local evt_page = self:getPageForXref(evt.xref)
-                if evt_page then
-                    if evt_page <= self.ui.document:getCurrentPage() then
-                        return true
-                    end
-                else
-                    if (evt.percent or 0) <= progress then
-                        return true
-                    end
-                end
-            else
-                -- progress==100 (全文模式), no xref, or non-rolling doc
-                if (evt.percent or 0) <= progress then
-                    return true
-                end
-            end
-        end
-    end
-
-    -- If no percent, no descriptions (or none visible), no events (or none visible)
-    -- Then it's probably not visible, unless it's a raw legacy item with just name?
-    -- Assume legacy items without percent are visible (0%)
-    if not entity.descriptions and not entity.events and not entity.percent then
-        return true
-    end
-
-    return false
+    return visible
 end
 
 -- Called when page changes
@@ -670,92 +634,27 @@ function XRayPlugin:matchXRayEntity(selected_text)
         return nil, nil
     end
 
-    -- Normalize the selected text
-    local normalized = selected_text:lower():gsub("^%s*(.-)%s*$", "%1")  -- trim
-    logger.info("XRayPlugin: Normalized text:", normalized)
-
-    -- Check characters
-    logger.info("XRayPlugin: Checking against characters...")
-    if self.characters and #self.characters > 0 then
-        logger.info("XRayPlugin: Have", #self.characters, "characters to check")
-        for i, character in ipairs(self.characters) do
-            logger.dbg("XRayPlugin: Checking character", i, ":", character.name)
-            if self:matchesEntity(normalized, character.name, character.aliases) then
-                logger.info("XRayPlugin: MATCHED character:", character.name)
-                return character, "character"
+    local normalized = selected_text:lower():gsub("^%s*(.-)%s*$", "%1")
+    if normalized == "" then return nil, nil end
+    local progress = self:getReaderProgress()
+    local allow_aliases = self:isAnalysisVisible(progress)
+    local function match(items)
+        for _, item in ipairs(items or {}) do
+            local entity = type(item) == "string" and { name = item } or item
+            if self:matchesEntity(normalized, entity.term or entity.name, allow_aliases and entity.aliases)
+                    and self:isEntityVisible(entity, progress) then
+                return entity
             end
         end
-    else
-        logger.info("XRayPlugin: No characters data")
     end
-
-    -- Check locations
-    logger.info("XRayPlugin: Checking against locations...")
-    if self.locations and #self.locations > 0 then
-        logger.info("XRayPlugin: Have", #self.locations, "locations to check")
-        for _, location in ipairs(self.locations) do
-            if self:matchesEntity(normalized, location.name) then
-                logger.info("XRayPlugin: MATCHED location:", location.name)
-                return location, "location"
-            end
-        end
-    else
-        logger.info("XRayPlugin: No locations data")
-    end
-
-    -- Check themes/terms
-    logger.info("XRayPlugin: Checking against themes...")
-    if self.themes and #self.themes > 0 then
-        logger.info("XRayPlugin: Have", #self.themes, "themes to check")
-        for _, theme in ipairs(self.themes) do
-            if self:matchesEntity(normalized, theme.term or theme.name) then
-                logger.info("XRayPlugin: MATCHED theme:", theme.term or theme.name)
-                return theme, "theme"
-            end
-        end
-    else
-        logger.info("XRayPlugin: No themes data")
-    end
-
-    -- No match in loaded cache - search forward caches for first appearance
-    logger.info("XRayPlugin: No match in loaded cache, searching forward caches...")
-
-    if not self.cache_manager then
-        local CacheManager = require("cachemanager")
-        self.cache_manager = CacheManager:new()
-    end
-
-    local book_path = self:getBookPath()
-    if book_path then
-        -- Get current reading progress
-        local _, _, current_progress = self:getReadingProgress()
-        current_progress = current_progress or 0
-
-        -- Also check the loaded xray_data progress as fallback
-        if self.xray_data and self.xray_data.analysis_progress then
-            current_progress = math.max(current_progress, self.xray_data.analysis_progress)
-        end
-
-        -- Create a wrapper function that matches the expected signature
-        local matchesEntityFunc = function(norm_text, entity_name, aliases)
-            return self:matchesEntity(norm_text, entity_name, aliases)
-        end
-
-        local entity, entity_type = self.cache_manager:searchEntityInForwardCaches(
-            book_path,
-            current_progress,
-            normalized,
-            matchesEntityFunc
-        )
-
-        if entity then
-            logger.info("XRayPlugin: Found entity in forward cache:", entity.name or entity.term or "unknown")
-            return entity, entity_type
-        end
-    end
-
-    logger.info("XRayPlugin: No match found for:", normalized)
-    return nil, nil  -- No match found
+    local character = match(self.characters)
+    if character then return character, "character" end
+    local location = match(self.locations)
+    if location then return location, "location" end
+    local theme = match(self.themes)
+    if theme then return theme, "theme" end
+    -- Never consult later partial caches during a selection.
+    return nil, nil
 end
 
 -- Get the visible text of the current page
@@ -798,12 +697,12 @@ function XRayPlugin:getCurrentPageText()
 end
 
 -- Check whether an entity's name or any alias appears in page_text
-function XRayPlugin.isEntityOnPage(_, entity, page_text)
+function XRayPlugin:isEntityOnPage(entity, page_text, progress)
     if not page_text or page_text == "" or not entity then return false end
     local text_lower = page_text:lower()
     local name = (entity.name or entity.term or ""):lower()
     if name ~= "" and text_lower:find(name, 1, true) then return true end
-    if entity.aliases then
+    if entity.aliases and self:isAnalysisVisible(progress) then
         for _, alias in ipairs(entity.aliases) do
             local a = (alias or ""):lower()
             if a ~= "" and text_lower:find(a, 1, true) then return true end
@@ -847,13 +746,7 @@ function XRayPlugin:showXRayPopup(entity, entity_type)
     logger.info("XRayPlugin: showXRayPopup - entity_type:", entity_type)
 
     if entity_type == "character" then
-        logger.warn("[XRAY-DBG] showXRayPopup: entity.name=", entity and entity.name or "nil",
-            "entity.events count=", entity and entity.events and #entity.events or 0,
-            "self.characters count=", self.characters and #self.characters or 0)
-        local loaded = self:_findLoadedCharacter(entity.name)
-        logger.warn("[XRAY-DBG] _findLoadedCharacter result:", loaded and loaded.name or "nil",
-            "events count=", loaded and loaded.events and #loaded.events or 0)
-        self:showCharacterDetails(loaded or entity)
+        self:showCharacterDetails(entity)
     elseif entity_type == "location" then
         self:showLocationDetails(entity)
     elseif entity_type == "theme" then
@@ -861,18 +754,6 @@ function XRayPlugin:showXRayPopup(entity, entity_type)
     else
         logger.warn("XRayPlugin: Unknown entity type:", entity_type)
     end
-end
-
--- Return the character from the currently-loaded cache by name, or nil.
-function XRayPlugin:_findLoadedCharacter(name)
-    if not name or not self.characters then return nil end
-    local norm = name:lower():gsub("^%s*(.-)%s*$", "%1")
-    for _, char in ipairs(self.characters) do
-        if char.name and char.name:lower():gsub("^%s*(.-)%s*$", "%1") == norm then
-            return char
-        end
-    end
-    return nil
 end
 
 function XRayPlugin:getMenuCounts()
@@ -1388,7 +1269,7 @@ function XRayPlugin:showCharacters(filter_to_page)
                 local text = name
                 if text and type(text) == "string" and #text > 0 then
                     total_count = total_count + 1
-                    if not filter_to_page or self:isEntityOnPage(char, page_text) then
+                    if not filter_to_page or self:isEntityOnPage(char, page_text, progress) then
                         table.insert(items, {
                             text = text,
                             callback = function()
@@ -1437,7 +1318,7 @@ function XRayPlugin:manageSyncServer(touchmenu_instance)
     local cs = get_cloud_sync(self.ui)
     if not cs then
         UIManager:show(InfoMessage:new{
-            text = "The Cloud storage plugin is required for syncing but isn't available.",
+            text = self.loc:t("cloud_sync_unavailable"),
             timeout = 3,
         })
         return
@@ -1641,6 +1522,18 @@ function XRayPlugin:onCloseWidget()
     end
 end
 
+function XRayPlugin:appendSyncErrors(message, errors)
+    if not errors or #errors == 0 then return message end
+    local lines = { message, "", self.loc:t("sync_error_details") }
+    for i = 1, math.min(#errors, 3) do
+        table.insert(lines, errors[i])
+    end
+    if #errors > 3 then
+        table.insert(lines, self.loc:t("sync_more_errors"):format(#errors - 3))
+    end
+    return table.concat(lines, "\n")
+end
+
 function XRayPlugin:uploadXRayData()
     if not self.settings.sync_server then return end
 
@@ -1651,7 +1544,7 @@ function XRayPlugin:uploadXRayData()
     self:autoLoadCache() -- Ensures self.cache_manager exists
 
     if not self.sync then
-        self.sync = newSync()
+        self.sync = newSync(self.loc)
     end
 
     local book_path = self:getBookPath()
@@ -1661,16 +1554,7 @@ function XRayPlugin:uploadXRayData()
 
             local result_msg = string.format(self.loc:t("upload_complete"), success, fail)
 
-            if errors and #errors > 0 then
-                result_msg = result_msg .. "\n\nError details:\n"
-                -- Limit to first 3 errors to ensure it fits on screen
-                for i = 1, math.min(#errors, 3) do
-                    result_msg = result_msg .. errors[i] .. "\n"
-                end
-                if #errors > 3 then
-                    result_msg = result_msg .. "...and " .. (#errors - 3) .. " more."
-                end
-            end
+            result_msg = self:appendSyncErrors(result_msg, errors)
 
             UIManager:show(InfoMessage:new{
                 text = result_msg,
@@ -1711,7 +1595,7 @@ function XRayPlugin:showRemoteMatchPicker()
     UIManager:show(msg)
     UIManager:forceRePaint()
 
-    if not self.sync then self.sync = newSync() end
+    if not self.sync then self.sync = newSync(self.loc) end
 
     local server = self.settings.sync_server
     local api = self.sync:getApi(server)
@@ -1720,7 +1604,8 @@ function XRayPlugin:showRemoteMatchPicker()
     UIManager:close(msg)
 
     if not folders or #folders == 0 then
-        UIManager:show(InfoMessage:new{ text = self.loc:t("remote_match_no_folders"), timeout = 4 })
+        local text = folders and self.loc:t("remote_match_no_folders") or self.loc:t("sync_listing_failed")
+        UIManager:show(InfoMessage:new{ text = text, timeout = 4 })
         return
     end
 
@@ -1785,7 +1670,7 @@ function XRayPlugin:downloadXRayData(force_download)
         self:autoLoadCache()
 
         if not self.sync then
-            self.sync = newSync()
+            self.sync = newSync(self.loc)
         end
 
         local pd = nil
@@ -1809,16 +1694,7 @@ function XRayPlugin:downloadXRayData(force_download)
                 skipped = skipped or 0
                 local result_msg = string.format(self.loc:t("download_complete"), success, fail, skipped)
 
-                if errors and #errors > 0 then
-                    result_msg = result_msg .. "\n\nError details:\n"
-                    -- Limit to first 3 errors to ensure it fits on screen
-                    for i = 1, math.min(#errors, 3) do
-                        result_msg = result_msg .. errors[i] .. "\n"
-                    end
-                    if #errors > 3 then
-                        result_msg = result_msg .. "...and " .. (#errors - 3) .. " more."
-                    end
-                end
+                result_msg = self:appendSyncErrors(result_msg, errors)
 
                 UIManager:show(InfoMessage:new{
                     text = result_msg,
@@ -1888,7 +1764,7 @@ function XRayPlugin:showLocations(filter_to_page)
     for _, loc in ipairs(self.locations) do
         if self:isEntityVisible(loc, progress) then
             total_count = total_count + 1
-            if not filter_to_page or self:isEntityOnPage(loc, page_text) then
+            if not filter_to_page or self:isEntityOnPage(loc, page_text, progress) then
                 local text = loc.name or "Unknown Location"
                 table.insert(items, {
                     text = text,
@@ -1925,25 +1801,28 @@ function XRayPlugin:showLocations(filter_to_page)
     UIManager:show(self.location_menu)
 end
 
+-- Early events reveal an entity, not its untimed description or role.
+function XRayPlugin:getVisibleDescription(entity, progress)
+    if entity.descriptions and #entity.descriptions > 0 then
+        local text = self.cache_manager:getDescriptionForProgress(entity.descriptions, progress)
+        if text ~= "" then return text end
+    elseif entity.description and self:isAnalysisVisible(progress) then
+        return entity.description
+    end
+    if not self:isAnalysisVisible(progress) then return self.loc:t("unread_material") end
+    return ""
+end
+
 function XRayPlugin:showLocationDetails(location)
     if not location then return end
 
     local name = location.name or "Unknown"
 
-    -- Handle new descriptions array format with progress filtering
-    local description = ""
-    if location.descriptions and #location.descriptions > 0 then
-        -- Get current reader progress (default to 100 if unavailable)
-        local progress = self:getReaderProgress()
-        description = self.cache_manager:getDescriptionForProgress(location.descriptions, progress)
-    elseif location.description then
-        -- Fallback to legacy single description field
-        description = location.description
-    end
-
+    local progress = self:getReaderProgress()
+    local description = self:getVisibleDescription(location, progress)
     local metadata = {}
 
-    if location.importance then
+    if location.importance and self:isAnalysisVisible(progress) then
         table.insert(metadata, (self.loc:t("importance")) .. ": " .. location.importance)
     end
 
@@ -2065,7 +1944,7 @@ function XRayPlugin:findCharacterByName(word)
 
     local word_lower = string.lower(word)
 
-    for _, char in ipairs(self.characters) do
+    for _, char in ipairs(self:getVisibleCharacters()) do
         local name_lower = string.lower(char.name or "")
 
         if name_lower == word_lower then
@@ -2095,20 +1974,11 @@ function XRayPlugin:showCharacterDetails(character)
 
     local name = character.name or "Unknown"
 
-    -- Handle new descriptions array format with progress filtering
-    local description = ""
-    if character.descriptions and #character.descriptions > 0 then
-        -- Get current reader progress (default to 100 if unavailable)
-        local progress = self:getReaderProgress()
-        description = self.cache_manager:getDescriptionForProgress(character.descriptions, progress)
-    elseif character.description then
-        -- Fallback to legacy single description field
-        description = character.description
-    end
-
+    local progress = self:getReaderProgress()
+    local description = self:getVisibleDescription(character, progress)
     local metadata = {}
 
-    if character.role then
+    if character.role and self:isAnalysisVisible(progress) then
         table.insert(metadata, (self.loc:t("role")) .. ": " .. character.role)
     end
 
@@ -2120,42 +1990,12 @@ function XRayPlugin:showCharacterDetails(character)
 
     local extra_buttons = {}
 
-    -- Filter events by reader progress
-    local progress = self:getReaderProgress()
-    local current_page = (self.ui and self.ui.document) and self.ui.document:getCurrentPage() or -1
-    local has_rolling = (self.ui and self.ui.rolling) and true or false
-    logger.warn("[XRAY-DBG] showCharacterDetails: char=", name,
-        "events count=", character.events and #character.events or 0,
-        "progress=", progress,
-        "current_page=", current_page,
-        "has_rolling=", has_rolling)
     local filtered_events = {}
-    if character.events then
-        for i, event in ipairs(character.events) do
-            local visible
-            if event.xref and progress < 100 and self.ui and self.ui.rolling and self.ui.document then
-                local evt_page = self:getPageForXref(event.xref)
-                logger.warn("[XRAY-DBG]   event[", i, "] xref={spine=", event.xref.spine,
-                    ",offset=", event.xref.offset, "} evt_page=", evt_page or "nil",
-                    "current_page=", current_page)
-                if evt_page then
-                    visible = evt_page <= current_page
-                else
-                    visible = (event.percent or 0) <= progress
-                end
-            else
-                logger.warn("[XRAY-DBG]   event[", i, "] fallback: event.percent=",
-                    event.percent or "nil", "progress=", progress,
-                    "has_xref=", event.xref and true or false)
-                visible = (event.percent or 0) <= progress
-            end
-            logger.warn("[XRAY-DBG]   event[", i, "] visible=", visible)
-            if visible then
-                table.insert(filtered_events, event)
-            end
+    for _, event in ipairs(character.events or {}) do
+        if self:isEntityVisible(event, progress) then
+            table.insert(filtered_events, event)
         end
     end
-    logger.warn("[XRAY-DBG] showCharacterDetails: filtered_events count=", #filtered_events)
 
     if #filtered_events > 0 then
         table.insert(extra_buttons, {
@@ -2167,6 +2007,30 @@ function XRayPlugin:showCharacterDetails(character)
     end
 
     self:showNativeDetails(name, description, metadata, extra_buttons)
+end
+
+-- Both event views navigate using the same validated bounds as the visibility check.
+function XRayPlugin:goToEventReference(event)
+    local target, chapter_start, next_chapter = self:getPageForXref(event.xref)
+    if not target then return false end
+    local doc = self.ui.document
+    local limit = self.settings.show_spoilers and doc:getPageCount() or doc:getCurrentPage()
+    if target > limit then return false end
+    self:closeAllMenus()
+    self.ui.link:addCurrentLocationToStack()
+    if event.anchor and event.anchor ~= "" then
+        -- CRE searches from the current cursor, so seed it after saving the return location.
+        doc:gotoPage(chapter_start)
+        local hits = doc:findText(event.anchor, 0, 0, true, chapter_start, false, 1, 0x0000)
+        local xp = hits and hits[1] and hits[1].start
+        local hit_page = xp and doc:getPageFromXPointer(xp)
+        if hit_page and hit_page >= chapter_start and hit_page < next_chapter and hit_page <= limit then
+            self.ui:handleEvent(Event:new("GotoXPointer", xp))
+            return true
+        end
+    end
+    self.ui:handleEvent(Event:new("GotoPage", target))
+    return true
 end
 
 function XRayPlugin:showCharacterEventsList(character, events)
@@ -2181,49 +2045,7 @@ function XRayPlugin:showCharacterEventsList(character, events)
         table.insert(items, {
             text = text,
             callback = function()
-                if event.anchor and event.xref and self.ui.rolling then
-                    local frag_n = event.xref.spine + 1
-                    local frag_xp = frag_n == 1
-                        and "/body/DocFragment"
-                        or ("/body/DocFragment[" .. frag_n .. "]")
-                    local start_page = self.ui.document:getPageFromXPointer(frag_xp)
-                    if start_page and start_page > 0 then
-                        -- Seed CRE's internal cursor to the chapter start before searching.
-                        -- findText's `page` param is dropped by the Lua wrapper and never
-                        -- reaches native CRE; only the internal cursor position matters.
-                        self.ui.document:gotoPage(start_page)
-                        local hits = self.ui.document:findText(
-                            event.anchor, 0, 0, true, start_page, false, 1, 0x0000
-                        )
-                        if hits and hits[1] then
-                            self:closeAllMenus()
-                            self.ui.link:addCurrentLocationToStack()
-                            self.ui:handleEvent(Event:new("GotoXPointer", hits[1]["start"]))
-                            return true
-                        end
-                    end
-                end
-                if event.xref and self.ui.rolling then
-                    local frag_n = event.xref.spine + 1
-                    local frag_xp = frag_n == 1
-                        and "/body/DocFragment"
-                        or ("/body/DocFragment[" .. frag_n .. "]")
-                    local chap_start = self.ui.document:getPageFromXPointer(frag_xp)
-                    if chap_start and chap_start > 0 then
-                        local next_xp = "/body/DocFragment[" .. (frag_n + 1) .. "]"
-                        local chap_end = self.ui.document:getPageFromXPointer(next_xp)
-                        if not chap_end or chap_end <= chap_start then
-                            chap_end = self.ui.document:getPageCount() + 1
-                        end
-                        local ratio = (event.xref.chapter_len or 0) > 0
-                            and (event.xref.offset / event.xref.chapter_len) or 0
-                        local target_page = chap_start + math.floor(ratio * (chap_end - chap_start))
-                        self:closeAllMenus()
-                        self.ui.link:addCurrentLocationToStack()
-                        self.ui:handleEvent(Event:new("GotoPage", target_page))
-                        return true
-                    end
-                end
+                if self:goToEventReference(event) then return true end
                 if event.percent then
                     self:closeAllMenus()
                     self.ui.link:addCurrentLocationToStack()
@@ -2254,11 +2076,14 @@ function XRayPlugin:showSummary()
         return
     end
 
-    local title = self.loc:t("summary_title")
-    local description = self.summary
-    local metadata = { "(Spoiler-free)" }
-
-    self:showNativeDetails(title, description, metadata)
+    if not self:isAnalysisVisible(self:getReaderProgress()) then
+        UIManager:show(InfoMessage:new{
+            text = self.loc:t("unread_material"),
+            timeout = 5,
+        })
+        return
+    end
+    self:showNativeDetails(self.loc:t("summary_title"), self.summary, {})
 end
 
 function XRayPlugin:showThemes(filter_to_page)
@@ -2295,7 +2120,7 @@ function XRayPlugin:showThemes(filter_to_page)
 
         if self:isEntityVisible(theme_obj, progress) then
             total_count = total_count + 1
-            if not filter_to_page or self:isEntityOnPage(theme_obj, page_text) then
+            if not filter_to_page or self:isEntityOnPage(theme_obj, page_text, progress) then
                 table.insert(items, {
                     text = theme_name,
                     callback = function()
@@ -2309,7 +2134,7 @@ function XRayPlugin:showThemes(filter_to_page)
     -- items[1] = filter toggle; need at least one theme entry
     if #items < 2 then
         UIManager:show(InfoMessage:new{
-            text = filter_to_page and self.loc:t("no_entities_on_page") or self.loc:t("no_theme_data"),
+            text = total_count == 0 and self.loc:t("unread_material") or self.loc:t("no_entities_on_page"),
             timeout = 3,
         })
         return
@@ -2332,14 +2157,8 @@ function XRayPlugin:showThemeDetails(theme)
     if not theme then return end
 
     local name = theme.term or theme.name or "Unknown"
-    local description = ""
+    local description = self:getVisibleDescription(theme, self:getReaderProgress())
     local metadata = {}
-
-    if theme.description then
-        description = theme.description
-    elseif type(theme) == "string" then
-        description = theme
-    end
 
     if theme.count then
         table.insert(metadata, self.loc:t("mention_count"):format(theme.count))
@@ -2417,63 +2236,7 @@ function XRayPlugin:showTimeline(filter_to_page)
                 table.insert(items, {
                 text = text,
                 callback = function()
-                    -- Navigation priority:
-                    -- 1. anchor + findText → exact xpointer (best precision)
-                    -- 2. xref DocFragment page interpolation (chapter-level precision)
-                    -- 3. GotoPercent fallback (legacy / PDF)
-                    if event.anchor and event.xref and self.ui.rolling then
-                        local frag_n = event.xref.spine + 1
-                        local frag_xp = frag_n == 1
-                            and "/body/DocFragment"
-                            or ("/body/DocFragment[" .. frag_n .. "]")
-                        local start_page = self.ui.document:getPageFromXPointer(frag_xp)
-                        if start_page and start_page > 0 then
-                            -- Seed CRE's internal cursor to the chapter start before searching.
-                            -- findText's `page` param is dropped by the Lua wrapper and never
-                            -- reaches native CRE; only the internal cursor position matters.
-                            -- Without this, origin=0 searches from the current reading page,
-                            -- which can match a completely different part of the book.
-                            self.ui.document:gotoPage(start_page)
-                            local hits = self.ui.document:findText(
-                                event.anchor, 0, 0, true, start_page, false, 1, 0x0000
-                            )
-                            if hits and hits[1] then
-                                self:closeAllMenus()
-                                self.ui.link:addCurrentLocationToStack()
-                                self.ui:handleEvent(Event:new("GotoXPointer", hits[1]["start"]))
-                                return true
-                            end
-                        end
-                        -- findText missed (e.g. t/s conversion mismatch); fall through
-                    end
-                    if event.xref and self.ui.rolling then
-                        -- Precise navigation via DocFragment page boundaries.
-                        -- spine is 0-based; CREngine DocFragment is 1-based.
-                        -- DocFragment[1] is written without an index qualifier in xpointers.
-                        local frag_n = event.xref.spine + 1
-                        local frag_xp = frag_n == 1
-                            and "/body/DocFragment"
-                            or ("/body/DocFragment[" .. frag_n .. "]")
-                        local next_xp = "/body/DocFragment[" .. (frag_n + 1) .. "]"
-                        local doc = self.ui.document
-                        local chap_start = doc:getPageFromXPointer(frag_xp)
-                        if chap_start and chap_start > 0 then
-                            local chap_end = doc:getPageFromXPointer(next_xp)
-                            if not chap_end or chap_end <= chap_start then
-                                chap_end = doc:getPageCount() + 1
-                            end
-                            local chapter_pages = math.max(1, chap_end - chap_start)
-                            local ratio = (event.xref.chapter_len or 0) > 0
-                                and (event.xref.offset / event.xref.chapter_len)
-                                or 0
-                            local target_page = chap_start + math.floor(ratio * chapter_pages)
-                            self:closeAllMenus()
-                            self.ui.link:addCurrentLocationToStack()
-                            self.ui:handleEvent(Event:new("GotoPage", target_page))
-                            return true
-                        end
-                        -- DocFragment lookup failed; show details as fallback
-                    end
+                    if self:goToEventReference(event) then return true end
                     -- No xref or lookup failed — show event details
                     local title = string.format(self.loc:t("timeline_event"), i)
                     local description = event.event or ""
@@ -2555,9 +2318,9 @@ function XRayPlugin:showHistoricalFigures(filter_to_page)
     for _, figure in ipairs(self.historical_figures) do
         if self:isEntityVisible(figure, progress) then
             total_count = total_count + 1
-            if not filter_to_page or self:isEntityOnPage(figure, page_text) then
+            if not filter_to_page or self:isEntityOnPage(figure, page_text, progress) then
                 local text = figure.name or "Unknown"
-                if figure.role then
+                if figure.role and self:isAnalysisVisible(progress) then
                     text = text .. " (" .. figure.role .. ")"
                 end
                 table.insert(items, {
@@ -2597,6 +2360,10 @@ end
 
 function XRayPlugin:showHistoricalFigureDetails(figure)
     local name = figure.name or "Unknown"
+    if not self:isAnalysisVisible(self:getReaderProgress()) then
+        self:showNativeDetails(name, self.loc:t("unread_material"), {})
+        return
+    end
     local description = figure.biography or ""
     local metadata = {}
 
@@ -2656,7 +2423,7 @@ function XRayPlugin:showChapterCharacters()
         return
     end
 
-    local found_chars = self.chapter_analyzer:findCharactersInText(chapter_text, self.characters)
+    local found_chars = self.chapter_analyzer:findCharactersInText(chapter_text, self:getVisibleCharacters())
 
     if #found_chars == 0 then
         UIManager:show(InfoMessage:new{
@@ -2718,8 +2485,16 @@ function XRayPlugin:showCharacterNotes()
 
     local items = {}
     local notes_count = 0
+    local visible_characters = self:getVisibleCharacters()
+    if #visible_characters == 0 then
+        UIManager:show(InfoMessage:new{
+            text = self.loc:t("unread_material"),
+            timeout = 5,
+        })
+        return
+    end
 
-    for _, char in ipairs(self.characters) do
+    for _, char in ipairs(visible_characters) do
         local char_name = char.name or self.loc:t("unknown_character")
         local note = self.notes_manager:getNote(self.character_notes, char.name)
         if note then
@@ -2746,7 +2521,7 @@ function XRayPlugin:showCharacterNotes()
         })
     end
 
-    for _, char in ipairs(self.characters) do
+    for _, char in ipairs(visible_characters) do
         local char_name = char.name or self.loc:t("unknown_character")
         local note = self.notes_manager:getNote(self.character_notes, char.name)
         if not note then
@@ -3056,13 +2831,7 @@ function XRayPlugin:syncCacheFromPartials()
     -- ========================================
     -- LEGACY: Fall back to X%.json partial cache system
     -- ========================================
-    local _, _, progress = self:getReadingProgress()
-    if not progress then progress = 100 end -- Fallback
-
-    if self.settings.show_spoilers then
-        logger.info("XRayPlugin: Spoiler mode enabled, forcing progress to 100%")
-        progress = 100
-    end
+    local progress = self:getReaderProgress()
 
     -- Find nearest partial cache <= progress
     local partial = self.cache_manager:getNearestPartialCache(book_path, progress)

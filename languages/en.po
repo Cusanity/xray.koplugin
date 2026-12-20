@@ -68,6 +68,24 @@ msgstr "View Options"
 msgid "menu_about"
 msgstr "About"
 
+msgid "cloud_sync_unavailable"
+msgstr "Enable the KOReader Cloud storage plugin to sync."
+
+msgid "unread_material"
+msgstr "This includes unread material. Read further or enable Full Text Mode to view it."
+
+msgid "invalid_analysis"
+msgstr "Invalid X-Ray data. Verify the file and try again."
+
+msgid "sync_listing_failed"
+msgstr "Could not list remote files. Check the connection and folder."
+
+msgid "sync_error_details"
+msgstr "Error details"
+
+msgid "sync_more_errors"
+msgstr "And %d more."
+
 msgid "menu_cloud_sync"
 msgstr "Cloud Sync"
 
