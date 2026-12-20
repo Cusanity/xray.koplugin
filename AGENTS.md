@@ -167,8 +167,9 @@ The desktop GUI operates on a **two-layer persistence architecture**:
 
 Use the **sibling `../koreader/` SDL emulator** for changes affecting reader UI,
 progress filtering, generated data, transfer, localization or packaging. Also run
-`luajit tests/reader_progress.lua` and `luajit tests/transfer.lua`. Those tests
-stub host services and cannot establish that the installed plugin works.
+`luajit tests/reader_progress.lua`, `luajit tests/transfer.lua` and
+`luajit tests/localization.lua`. Those tests stub host services
+and cannot establish that the installed plugin works.
 
 Keep the sibling checkout read-only. Check its revision, `doc/Building.md`, `kodev`
 and `make/emulator.mk`. Reuse an existing isolated build of that revision or
@@ -184,6 +185,11 @@ cd "$work/koreader"
 ./kodev build
 KO_HOME="$work/profile" ./kodev run --no-build -W 600 -H 800 -D 160 "$work/profile/book.epub"
 ```
+
+For localization changes, repeat with fresh profiles. Before each run, set
+the disposable profile's `settings.reader.lua` to `return { language = "en" }`,
+then use `zh_CN` and `zh_TW` for the other two runs. Check the title and controls
+in each language.
 
 For a prebuilt emulator, skip cloning and building. Use the same fresh profile.
 The helper packages the current plugin via `.github/package_plugin.py` (stage

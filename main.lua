@@ -269,11 +269,11 @@ function XRayPlugin:init()
     -- Load localization module
     local Localization = require("localization_xray")
     self.loc = Localization
-    self.loc:init() -- Load saved language preference
+    self.loc:init()
 
     self:onDispatcherRegisterActions()
 
-    logger.info("XRayPlugin v1.0.0: Initialized with language:", self.loc:getLanguage())
+    logger.info("XRayPlugin: Initialized with language:", self.loc:getLanguage())
 end
 
 -- Get current reader progress as percentage (0-100)
@@ -463,7 +463,7 @@ function XRayPlugin:onReaderReady()
     -- Add X-Ray button to the highlight dialog
     self.ui.highlight:addToHighlightDialog("08_xray", function(highlight_instance)
         return {
-            text = "X-Ray",
+            text = self.loc:t("menu_xray"),
             show_in_highlight_dialog_func = function()
                 self:autoLoadCache()
 
@@ -1159,34 +1159,6 @@ function XRayPlugin:registerActions()
     })
 end
 
-function XRayPlugin:showLanguageSelection()
-    local ButtonDialog = require("ui/widget/buttondialog")
-    local function changeLang(lang_code)
-        UIManager:close(self.ldlg)
-
-        if self.loc then
-            self.loc:setLanguage(lang_code)
-        end
-
-        UIManager:show(InfoMessage:new{
-            text = self.loc:t("language_changed") .. "\n\n" .. self.loc:t("please_restart"),
-            timeout = 4
-        })
-    end
-
-    local buttons = {
-        {
-            {
-                text = "简体中文 " .. (self.loc:getLanguage() == "zh" and "*" or ""),
-                callback = function() changeLang("zh") end
-            }
-        },
-    }
-
-    self.ldlg = ButtonDialog:new{title = "语言", buttons = buttons}
-    UIManager:show(self.ldlg)
-end
-
 function XRayPlugin:closeAllMenus()
     local function close_widget(w)
         if w then UIManager:close(w) end
@@ -1816,7 +1788,7 @@ end
 function XRayPlugin:showLocationDetails(location)
     if not location then return end
 
-    local name = location.name or "Unknown"
+    local name = location.name or self.loc:t("unknown_name")
 
     local progress = self:getReaderProgress()
     local description = self:getVisibleDescription(location, progress)
@@ -1972,7 +1944,7 @@ end
 function XRayPlugin:showCharacterDetails(character)
     if not character then return end
 
-    local name = character.name or "Unknown"
+    local name = character.name or self.loc:t("unknown_name")
 
     local progress = self:getReaderProgress()
     local description = self:getVisibleDescription(character, progress)
@@ -2040,7 +2012,7 @@ function XRayPlugin:showCharacterEventsList(character, events)
     local items = {}
 
     for _, event in ipairs(events) do
-        local text = event.event or "Event"
+        local text = event.event or self.loc:t("event_label")
 
         table.insert(items, {
             text = text,
@@ -2156,7 +2128,7 @@ end
 function XRayPlugin:showThemeDetails(theme)
     if not theme then return end
 
-    local name = theme.term or theme.name or "Unknown"
+    local name = theme.term or theme.name or self.loc:t("unknown_name")
     local description = self:getVisibleDescription(theme, self:getReaderProgress())
     local metadata = {}
 
@@ -2221,7 +2193,7 @@ function XRayPlugin:showTimeline(filter_to_page)
             end
 
             if on_page then
-                local event_text = event.event or "Event"
+                local event_text = event.event or self.loc:t("event_label")
                 -- Strip legacy duplicate-name prefix: old data was built as
                 -- char_name..event_text so the name appears twice in a row.
                 local char = event.character or ""
@@ -2319,7 +2291,7 @@ function XRayPlugin:showHistoricalFigures(filter_to_page)
         if self:isEntityVisible(figure, progress) then
             total_count = total_count + 1
             if not filter_to_page or self:isEntityOnPage(figure, page_text, progress) then
-                local text = figure.name or "Unknown"
+                local text = figure.name or self.loc:t("unknown_name")
                 if figure.role and self:isAnalysisVisible(progress) then
                     text = text .. " (" .. figure.role .. ")"
                 end
@@ -2359,7 +2331,7 @@ function XRayPlugin:showHistoricalFigures(filter_to_page)
 end
 
 function XRayPlugin:showHistoricalFigureDetails(figure)
-    local name = figure.name or "Unknown"
+    local name = figure.name or self.loc:t("unknown_name")
     if not self:isAnalysisVisible(self:getReaderProgress()) then
         self:showNativeDetails(name, self.loc:t("unread_material"), {})
         return
@@ -2526,7 +2498,7 @@ function XRayPlugin:showCharacterNotes()
         local note = self.notes_manager:getNote(self.character_notes, char.name)
         if not note then
             table.insert(items, {
-                text = "➕ " .. char_name .. " (" .. self.loc:t("add_note") .. ")",
+                text = self.loc:t("add_note_for", char_name),
                 callback = function()
                     self:addCharacterNote(char)
                 end,

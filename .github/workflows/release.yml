@@ -60,6 +60,7 @@ jobs:
           luacheck .
           (cd "$STAGING/xray.koplugin" && luajit "$GITHUB_WORKSPACE/tests/transfer.lua")
           (cd "$STAGING/xray.koplugin" && luajit "$GITHUB_WORKSPACE/tests/reader_progress.lua")
+          (cd "$STAGING/xray.koplugin" && luajit "$GITHUB_WORKSPACE/tests/localization.lua")
 
           echo "ZIP=${ZIP}" >> "$GITHUB_ENV"
           echo "Created ${ZIP} ($(du -sh "$ZIP" | cut -f1))"

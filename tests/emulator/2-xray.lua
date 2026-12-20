@@ -11,6 +11,11 @@ end
 
 local function check(reader)
     local xray = assert(reader.xray, "X-Ray did not load")
+    local language = G_reader_settings:readSetting("language") or "en"
+    local titles = { en = "X-Ray Quick Access", zh_CN = "X-Ray快速访问", zh_TW = "X-Ray快速訪問" }
+    if titles[language] then
+        assert(xray.loc:t("quick_menu_title") == titles[language], "Unexpected X-Ray menu language")
+    end
     local path = xray:getBookPath()
     assert(path == home .. "/book.epub", "Unexpected test book")
     local pages = reader.document:getPageCount()

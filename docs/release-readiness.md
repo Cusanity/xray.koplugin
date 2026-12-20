@@ -10,7 +10,7 @@ A new reader must be able to configure a model, generate a usable EPUB analysis,
 | --- | --- | --- |
 | R1 P1 | Chapter progress at 100%, an early event with a late description, selection and untimed details could disclose unread content. Use book progress and resolved event pages. Hide combined material until its analyzed range is read. Keep explicit Full Text Mode. | Reader, medium. `tests/reader_progress.lua` covers boundaries, selection, reflow, aliases, summary, navigation and later search hits. Device replay pending. |
 | R2 P1 | Duplicate or absent quotations were positioned at the first hit or midpoint. Search actual spine slices and defer uncertain positions to the chunk end. This can delay an event. | Pipeline, medium. `tests/test_pipeline.py` checks repeated anchors, synthetic headers and unique text. Older completed analyses require regeneration for new positions. |
-| T1 P1 | The baseline workflow file list produced a ZIP that failed to require webdavapi twice. The sibling lacks the old standalone modules. Package tracked root Lua modules and test the extracted ZIP. | Release, small. Both Lua suites pass without source-tree imports. The emulator loaded the packaged sync module. Live Cloud Sync is pending. |
+| T1 P1 | The baseline workflow file list produced a ZIP that failed to require webdavapi twice. The sibling lacks the old standalone modules. Package tracked root Lua modules and test the extracted ZIP. | Release, small. All three Lua suites pass without source-tree imports. The emulator downloaded data from a loopback WebDAV fixture. External Cloud Sync is pending. |
 | T2 P1 | A forced download returning 503 destroyed local analysis. An HTML response with status 200 overwrote desktop JSON. Stage and validate each file before replacing it. Preserve existing notes. | Transfer, medium. `tests/transfer.lua` and `tests/test_transfer.py` cover failed, malformed and successful transfers. Real server and filesystem testing pending. |
 | T3 P1 | Multiple direct pushes target one open book. Reject multi-book direct push in desktop and headless mode. Retain the CLI prompt per book. Use explicit remote folder matching for renamed EPUBs. | Desktop, small. Automated selection and start checks pass. Confirm intended book on device. |
 | D1 P1 | Apply passed a false button state that skipped .env. The wizard hid the optional OpenAI-compatible key. Save both stores and show failures. Each file is replaced individually, so a failed second write needs a retry. | Desktop, medium. `tests/test_settings.py` exercises real controls, wizard, restart, fallback and retry. |
@@ -42,6 +42,7 @@ stage=$(mktemp -d)
 unzip -q candidate.zip -d "$stage"
 (cd "$stage/xray.koplugin" && luajit "$root/tests/reader_progress.lua")
 (cd "$stage/xray.koplugin" && luajit "$root/tests/transfer.lua")
+(cd "$stage/xray.koplugin" && luajit "$root/tests/localization.lua")
 ```
 
 - Baseline had 10 passing Python tests. The integrated suite passed 24 tests including an isolated subprocess running eight Qt cases. The virtual environment was installed from baseline requirements, then the retired direct package was uninstalled. pip check passed. i18n passed for 355 desktop keys, two translation dictionaries, 11 Lua files and three catalogs. Luacheck reported zero warnings and errors across 13 Lua files.
@@ -54,9 +55,15 @@ unzip -q candidate.zip -d "$stage"
 
 The [emulator procedure](../AGENTS.md#required-koreader-emulator-check) passed for plugin `a2aa9b9` using the sibling KOReader frontend and plugins at `26bcacf80`. The Linux x86-64 nightly `abc1062` supplied native binaries and fonts. Both revisions pin koreader-base `7500d3034`. The headless SDL device identified itself as Emulator at 600×800 and 160 DPI.
 
-The fresh profile from `tests/emulator/prepare.py` rendered 11 pages. The installed ZIP loaded the local analysis. Mira's early description appeared at 9%, Noah and Mira's later description appeared on the last page, and Noah disappeared again on page one. Note save and reload and sync module initialization passed. The log contained `XRAY EMULATOR PASS` and exit code 0. Visual inspection confirmed readable book text, menu and character details. The test calls reader methods directly. Touch input and live transfers remain open.
+The fresh profile from `tests/emulator/prepare.py` rendered 11 pages. The installed ZIP loaded the local analysis. Mira's early description appeared at 9%, Noah and Mira's later description appeared on the last page, and Noah disappeared again on page one. Note save and reload and sync module initialization passed. The log contained `XRAY EMULATOR PASS` and exit code 0. Visual inspection confirmed readable book text, menu and character details. The test calls reader methods directly. That first run did not exercise touch input or live transfers.
 
-**Open localization finding** — the host selected English, but `localization_xray.lua` forces Chinese in `loadLanguage()`. The menu and detail buttons displayed Chinese. Verify language selection separately before claiming English reader support.
+### Localization and transfer follow-up
+
+The initial run exposed Chinese controls in an English reader. X-Ray now follows KOReader and falls back to English for unsupported locales. The release workflow runs the localization suite against the extracted ZIP. It covers locale aliases, missing catalogs and keys, escaped quotes and formatting.
+
+The same sibling emulator ran the corrected ZIP with English, Simplified Chinese and Traditional Chinese profiles. The menu title and detail controls matched each profile. The 11-page progress and note checks passed.
+
+For transfer testing, a temporary harness in the isolated guest sent new analysis over HTTP to the packaged receiver, then forced a WebDAV download using a local PROPFIND and GET fixture. Each replacement changed Mira's visible description and preserved her note. The guest had only loopback networking. This extra harness is separate from the default smoke test. Physical input, LAN access and external providers remain unverified.
 
 ## Remaining release gates and rollback
 
